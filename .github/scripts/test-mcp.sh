@@ -101,6 +101,25 @@ curl_in() {
         -s --max-time 30 "$@" || true
 }
 
+# post_raw <path> <header>... — `postb`, with the body read from standard
+# input, and with a header line of `@-` read from there instead. A byte that
+# is not UTF-8 reaches nginx only this way: `docker run` replaces it with
+# U+FFFD in an argument.
+post_raw() {
+    local path=$1
+    shift
+    local args=() data=(--data-binary @-)
+    for h in "$@"; do
+        args+=(-H "$h")
+        # Standard input carries the headers, so the body is a fixed one.
+        if [ "$h" = "@-" ]; then data=(--data-binary '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'); fi
+    done
+    docker run --rm -i --network "container:$container" curlimages/curl:8.11.1 \
+        -s --max-time 30 -X POST -H 'Content-Type: application/json' "${args[@]}" \
+        "${data[@]}" -w ' %{http_code}' "http://127.0.0.1:8002$path" |
+        awk '{status=$NF; $NF=""; print status, $0}' || true
+}
+
 # post <path> <header>... — prints "<status> <body>".
 post() {
     local path=$1
@@ -364,13 +383,13 @@ read -r status body < <(postb /mcp-legacy "$(call search)" "$O" 'Mcp-Method: too
 check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "an older client's Mcp-Name header can't make a call free"
 # Nor does one that isn't text: the version alone picks the body, so the
 # other headers are never decoded.
-read -r status body < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":4,"method":"tools/list"}' "$O" $'Mcp-Name: \xff')
-check "$status $(jq 'has("result")' <<<"$body")" "200 true" "an older client's undecodable Mcp-Name header is ignored"
+read -r status body < <(printf 'Mcp-Name: \xff\n' | post_raw /mcp-legacy "$O" @-)
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "an older client's Mcp-Name header that is not UTF-8 is ignored"
 # A 2026-07-28 client on the same location is still read from its headers.
 read -r status body < <(postb /mcp-legacy "$(call ping)" "$V" 'Mcp-Method: tools/call' 'Mcp-Name: summarize')
 check "$status $(jq -r '.error.data.amount_msat' <<<"$body")" "402 5000" "a 2026-07-28 client is still classified by its headers"
-read -r status body < <(postb /mcp-legacy "$(call ping)" "$V" 'Mcp-Method: tools/call' $'Mcp-Name: \xff')
-check "$status $(jq -r '.error.code' <<<"$body")" "400 -32020" "and its undecodable Mcp-Name header is still refused"
+read -r status body < <(printf 'Mcp-Name: \xff\n' | post_raw /mcp-legacy "$V" 'Mcp-Method: tools/call' @-)
+check "$status $(jq -r '.error.code' <<<"$body")" "400 -32020" "and its Mcp-Name header that is not UTF-8 is still refused"
 
 echo "Older clients, session traffic:"
 for m in GET DELETE; do
@@ -397,8 +416,9 @@ bad_body '{"method":"tools/call","params":{}}' -32602 "a call without a name is 
 bad_body '{"method":"tools/call"' -32700 "a body that is not JSON is refused"
 bad_body '' -32700 "an empty body is refused"
 # `arguments` is skipped, not decoded, so the byte is caught by checking the whole body.
-bad_body $'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"q":"\xff"}}}' -32700 \
-    "a byte that is not UTF-8 inside arguments is refused"
+read -r status body < <(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"q":"\xff"}}}' |
+    post_raw /mcp-legacy "$O")
+check "$status $(jq -r '.error.code' <<<"$body")" "400 -32700" "a byte that is not UTF-8 inside arguments is refused"
 pad=$(printf 'x%.0s' $(seq 1 4000))
 big='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"pad":"'$pad'"}}}'
 read -r status body < <(postb /mcp-legacy "$big" "$O")

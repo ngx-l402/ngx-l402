@@ -1478,7 +1478,7 @@ pub struct ModuleConfig {
     // header instead of treating every `POST` to the endpoint alike. Tri-state
     // like `enable`, so an inner location can turn it off.
     mcp: Option<bool>,
-    // `l402_mcp_tool <name> <msat>;` lines. A tool without a line costs the
+    // `l402_mcp_tool <name> <msat>|free;` lines. A tool without a line costs the
     // location's default price, so a new tool is never free by accident.
     mcp_tools: Vec<(String, McpToolPrice)>,
     // `l402_mcp_charge` methods. Empty means unset: `tools/call` only.
@@ -2130,6 +2130,11 @@ struct McpRequestHeaders {
     method: Vec<String>,
     name: Vec<String>,
     version: Vec<String>,
+    /// The first `Mcp-Method` or `Mcp-Name` whose value isn't UTF-8, by its
+    /// header name. Only a request classified from its headers is refused for
+    /// it: an older client is read from its body and these headers are not
+    /// consulted.
+    undecodable: Option<&'static str>,
 }
 
 impl McpRequestHeaders {
@@ -2144,7 +2149,12 @@ impl McpRequestHeaders {
 
 /// Collect every `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version` value.
 /// All occurrences are kept so a duplicate is refused rather than one silently
-/// picked, and a value that isn't UTF-8 is refused.
+/// picked.
+///
+/// A version that isn't UTF-8 is refused here, because the version decides
+/// where the request is read from. An `Mcp-Method` or `Mcp-Name` that isn't
+/// UTF-8 is only noted in `undecodable`: the caller refuses it when the
+/// headers classify the request, and ignores it when the body does.
 ///
 /// # Safety
 /// `request` must be the valid pointer nginx passed to the access handler.
@@ -2153,24 +2163,29 @@ unsafe fn mcp_request_headers(
 ) -> Result<McpRequestHeaders, McpDecision> {
     let req = unsafe { Request::from_ngx_http_request(request) };
     let (mut method, mut name, mut version) = (Vec::new(), Vec::new(), Vec::new());
+    let mut undecodable = None;
     for (k, v) in req.headers_in_iterator() {
         let Ok(k) = k.to_str() else { continue };
-        let slot = if k.eq_ignore_ascii_case("mcp-method") {
-            &mut method
+        let (slot, mirrored) = if k.eq_ignore_ascii_case("mcp-method") {
+            (&mut method, Some("Mcp-Method"))
         } else if k.eq_ignore_ascii_case("mcp-name") {
-            &mut name
+            (&mut name, Some("Mcp-Name"))
         } else if k.eq_ignore_ascii_case("mcp-protocol-version") {
-            &mut version
+            (&mut version, None)
         } else {
             continue;
         };
-        match v.to_str() {
-            Ok(v) => slot.push(v.to_string()),
-            Err(_) => {
-                return Err(McpDecision::Reject(format!(
-                    "{} header is not valid UTF-8",
-                    k
-                )))
+        match (v.to_str(), mirrored) {
+            (Ok(v), _) => slot.push(v.to_string()),
+            (Err(_), Some(header)) => {
+                if undecodable.is_none() {
+                    undecodable = Some(header);
+                }
+            }
+            (Err(_), None) => {
+                return Err(McpDecision::Reject(
+                    "MCP-Protocol-Version header is not valid UTF-8".to_string(),
+                ))
             }
         }
     }
@@ -2178,6 +2193,7 @@ unsafe fn mcp_request_headers(
         method,
         name,
         version,
+        undecodable,
     })
 }
 
@@ -2187,8 +2203,8 @@ enum McpBody {
     Pending,
     /// The whole body, from memory.
     Ready(Vec<u8>),
-    /// nginx spooled the body to a temp file: it is larger than
-    /// `client_body_buffer_size`.
+    /// nginx spooled the body to a temp file, as it does with one it won't
+    /// hold in `client_body_buffer_size`.
     TooLarge,
     /// nginx won't read a body for this request (a subrequest, or a body
     /// already discarded).
@@ -2536,7 +2552,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                     log_ref,
                     "L402 MCP request body can't be classified: {}",
                     if too_large {
-                        "larger than client_body_buffer_size; raise it for this location"
+                        "nginx spooled it to disk; raise client_body_buffer_size for this location"
                     } else {
                         "nginx reads no body for a subrequest or a discarded body"
                     }
@@ -2577,12 +2593,15 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                 mcp_request_id = id;
                 decision
             }
-            None => ngx_l402_core::classify_mcp_request(
-                &headers.view(),
-                charge,
-                &mcp_tools,
-                mcp_upstream_validates,
-            ),
+            None => match headers.undecodable {
+                Some(header) => McpDecision::Reject(format!("{header} header is not valid UTF-8")),
+                None => ngx_l402_core::classify_mcp_request(
+                    &headers.view(),
+                    charge,
+                    &mcp_tools,
+                    mcp_upstream_validates,
+                ),
+            },
         }),
         (Some(_), Some(Err(refused))) => Some(refused),
         _ => None,

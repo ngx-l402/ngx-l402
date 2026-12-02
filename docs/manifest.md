@@ -127,11 +127,13 @@ A route with `l402_mcp on;` carries an `mcp` block, and its
 
 - `tools` holds only the tools with an `l402_mcp_tool` line. It is not the
   server's tool list: ask the server with `tools/list`, which is free.
-- A tool that isn't listed costs the route's `price`.
+- A tool that isn't listed costs the route's `price`, unless a Redis price
+  applies to the call: the tool's own key or the route's. `price` is the
+  static fallback, as described above.
 - A tool with `"type": "free"` passes without payment under every method in
   `charged_methods`.
 - As with `price`, a tool's Redis price (`mcp-tool:<path>:<tool>`) is not
-  reflected.
+  reflected. The payment challenge always carries the price actually charged.
 
 ---
 

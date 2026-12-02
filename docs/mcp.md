@@ -35,8 +35,9 @@ location /mcp {
 
 ## Trust model — read this first
 
-The module never reads the request body. It reads the tool from the headers the
-2026-07-28 Streamable HTTP transport mirrors from the body:
+For a 2026-07-28 client the module does not read the request body. It reads the
+tool from the headers the 2026-07-28 Streamable HTTP transport mirrors from the
+body:
 
 ```http
 POST /mcp
@@ -62,7 +63,9 @@ So header-based pricing is only as strong as the upstream's validation:
 - The client's version is checked as well: the headers are trusted only when
   `MCP-Protocol-Version` is a real date, `2026-07-28` or later. Anything older is
   refused (see below), unless [`l402_mcp_legacy`](#older-clients) is on: then
-  it is read from the request body instead, which needs no such declaration.
+  it is read from the request body instead. The location still needs
+  `l402_mcp_upstream_validates on;`, because 2026-07-28 clients on it are read
+  from their headers as before, and `nginx -t` fails without it.
 
 ---
 
@@ -247,7 +250,7 @@ unchanged.
 | `tools/call` for a tool listed `free` | Passes through free |
 | `tools/call` for any other tool | Charged at that tool's price |
 | A body that can't be read one way only (below) | `400` |
-| A body larger than `client_body_buffer_size` | `413` |
+| A body nginx spooled to disk (see [Body size](#body-size)) | `413` |
 
 **The challenge is a JSON-RPC error response, not a `402`.** An older client
 reads an HTTP `402` as a broken connection, and some end the whole session on
@@ -272,11 +275,17 @@ a guess:
 | A charged call whose `params` isn't an object, or whose name isn't a non-empty string | `-32602` |
 
 These limits apply to the request object and to `params` of a charged call.
-What a tool receives in `arguments` is not inspected.
+What a tool receives in `arguments` is not inspected, beyond the whole body
+having to be valid UTF-8.
 
-**Body size.** The module classifies a body only from memory. One larger than
+<a id="body-size"></a>
+**Body size.** The module classifies a body only from memory, and refuses with
+`413` one that nginx spooled to a temporary file. When nginx does that depends
+on
 [`client_body_buffer_size`](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_buffer_size)
-(16k by default) is spooled to disk by nginx and refused with `413`. Raise it on
+(8k by default on x86-64, 16k on other 64-bit platforms), but that size is not
+an exact limit: a body sent with a `Content-Length` stays in memory up to about
+1.25 times it. The module does not compare lengths itself. Raise the buffer on
 the location if your tools take large arguments:
 
 ```nginx
@@ -285,6 +294,10 @@ location /mcp {
     client_body_buffer_size 1m;
 }
 ```
+
+[`client_max_body_size`](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+is a separate limit: nginx itself answers a larger body with `413` before the
+module sees it.
 
 **Trust.** For these requests the module prices exactly what the upstream will
 run, so nothing depends on the upstream checking headers. It depends instead on

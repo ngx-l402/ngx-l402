@@ -137,7 +137,9 @@ post_status() {
 }
 
 # call <tool> — the body of a `tools/call` for it.
-call() { printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":{}}}' "$1"; }
+# call <tool> [id] — a `tools/call` body. Give two calls of one tool different
+# ids when each must be found in the upstream's log.
+call() { printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"%s","arguments":{}}}' "${2:-1}" "$1"; }
 
 check() {
     if [ "$1" = "$2" ]; then
@@ -310,14 +312,16 @@ allow=$(curl_in -X GET -H "$V" -o /dev/null -D - http://127.0.0.1:8002/mcp |
 check "$allow" POST "the 405 names POST in Allow"
 
 echo "Older clients (l402_mcp_legacy):"
-read -r status _ < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}')
-check "$status" 200 "initialize with no version header passes free"
+# A challenge to an older client's call is a `200` too, so a free call is
+# checked by the upstream's `result`, not by its status alone.
+read -r status body < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}')
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "initialize with no version header passes free"
 read -r status _ < <(postb /mcp-legacy '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$O")
 check "$status" 200 "a notification passes free"
-read -r status _ < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$O")
-check "$status" 200 "tools/list passes free"
-read -r status _ < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":3,"result":{}}' "$O")
-check "$status" 200 "a response to the server passes free"
+read -r status body < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$O")
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "tools/list passes free"
+read -r status body < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":3,"result":{}}' "$O")
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "a response to the server passes free"
 # An older client reads a `402` as a broken transport, so its challenge is the
 # JSON-RPC error response to its request, over `200`.
 read -r status body < <(postb /mcp-legacy "$(call search)" "$O")
@@ -345,18 +349,28 @@ check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "a chunked body is r
 # handler has to wait for the read instead of finding the body already there.
 read -r status body < <(postb /mcp-legacy "$(call search)" "$O" 'Expect: 100-continue')
 check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "a body that arrives after the headers is waited for"
-read -r status _ < <(postb /mcp-legacy "$(call ping)" "$O" 'Expect: 100-continue')
-check "$status" 200 "and a free call sent that way reaches the upstream"
-read -r status _ < <(postb /mcp-legacy "$(call ping)" "$O")
-check "$status" 200 "a tool listed free passes unpaid"
-check "$(docker exec "$container" tail -n 1 /tmp/mcp-upstream.log)" "$(call ping)" \
+# Each free call has its own id, so the upstream's log shows that this call
+# arrived and not an earlier one with the same body.
+read -r status body < <(postb /mcp-legacy "$(call ping 41)" "$O" 'Expect: 100-continue')
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "and a free call sent that way reaches the upstream"
+check "$(docker exec "$container" tail -n 1 /tmp/mcp-upstream.log)" "$(call ping 41)" \
+    "with its body unchanged"
+read -r status body < <(postb /mcp-legacy "$(call ping 42)" "$O")
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "a tool listed free passes unpaid"
+check "$(docker exec "$container" tail -n 1 /tmp/mcp-upstream.log)" "$(call ping 42)" \
     "the upstream receives the body unchanged"
 # Headers an older client has no reason to send don't decide anything.
 read -r status body < <(postb /mcp-legacy "$(call search)" "$O" 'Mcp-Method: tools/call' 'Mcp-Name: ping')
 check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "an older client's Mcp-Name header can't make a call free"
+# Nor does one that isn't text: the version alone picks the body, so the
+# other headers are never decoded.
+read -r status body < <(postb /mcp-legacy '{"jsonrpc":"2.0","id":4,"method":"tools/list"}' "$O" $'Mcp-Name: \xff')
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "an older client's undecodable Mcp-Name header is ignored"
 # A 2026-07-28 client on the same location is still read from its headers.
 read -r status body < <(postb /mcp-legacy "$(call ping)" "$V" 'Mcp-Method: tools/call' 'Mcp-Name: summarize')
 check "$status $(jq -r '.error.data.amount_msat' <<<"$body")" "402 5000" "a 2026-07-28 client is still classified by its headers"
+read -r status body < <(postb /mcp-legacy "$(call ping)" "$V" 'Mcp-Method: tools/call' $'Mcp-Name: \xff')
+check "$status $(jq -r '.error.code' <<<"$body")" "400 -32020" "and its undecodable Mcp-Name header is still refused"
 
 echo "Older clients, session traffic:"
 for m in GET DELETE; do
@@ -382,12 +396,15 @@ bad_body "[$(call ping),$(call summarize)]" -32600 "a batch is refused"
 bad_body '{"method":"tools/call","params":{}}' -32602 "a call without a name is refused"
 bad_body '{"method":"tools/call"' -32700 "a body that is not JSON is refused"
 bad_body '' -32700 "an empty body is refused"
+# `arguments` is skipped, not decoded, so the byte is caught by checking the whole body.
+bad_body $'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"q":"\xff"}}}' -32700 \
+    "a byte that is not UTF-8 inside arguments is refused"
 pad=$(printf 'x%.0s' $(seq 1 4000))
 big='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"pad":"'$pad'"}}}'
-read -r status _ < <(postb /mcp-legacy "$big" "$O")
-check "$status" 200 "a body within client_body_buffer_size is read"
+read -r status body < <(postb /mcp-legacy "$big" "$O")
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "a body nginx keeps in memory is read"
 read -r status body < <(postb /mcp-legacy-small "$big" "$O")
-check "$status $(jq -r '.error.code' <<<"$body")" "413 -32600" "a body beyond client_body_buffer_size is refused, not guessed at"
+check "$status $(jq -r '.error.code' <<<"$body")" "413 -32600" "a body nginx spools to disk is refused, not guessed at"
 # Without the directive an older client is refused as before.
 read -r status body < <(postb /mcp "$(call ping)" "$O")
 check "$status $(jq -r '.error.code' <<<"$body")" "400 -32022" "without l402_mcp_legacy an older client is still refused"

@@ -14,6 +14,7 @@ mod escaping;
 mod fast_exit;
 mod fee;
 mod info;
+mod keyset_refresh;
 mod l402_header;
 mod mcp;
 mod nginx_version;
@@ -32,6 +33,7 @@ pub use escaping::{escape_json, html_escape};
 pub use fast_exit::install_fast_exit;
 pub use fee::{fee_reserve_msat, melt_reserve_msat, sat_to_msat, MSAT_PER_SAT};
 pub use info::{render as render_info, GlobalInfo, LocationInfo};
+pub use keyset_refresh::{KeysetRefreshLimiter, DEFAULT_KEYSET_REFRESH_INTERVAL};
 pub use l402_header::{is_l402_scheme, parse_l402_header_value};
 pub use mcp::{
     classify as classify_mcp_request, decode_mcp_name, jsonrpc_error_body, mcp_tool_price_key,

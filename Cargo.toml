@@ -17,7 +17,7 @@ exclude = ["grpc-server", "stress-test"]
 
 [dependencies]
 ngx = { version = "0.5.1" }
-l402_middleware = { version = "2.3.6", default-features = false }
+l402_middleware = { version = "2.3.7", default-features = false }
 ngx_l402_core = { path = "ngx_l402_core" }
 tokio = { version = "1.33.0", features = ["full"] }
 futures = "0.3"
@@ -33,7 +33,7 @@ env_logger = "0.11"
 chrono = "0.4"
 url = "2.5"
 ciborium = "0.2.2"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 lightning = "0.2.2"
 openssl-probe = "0.1.5"

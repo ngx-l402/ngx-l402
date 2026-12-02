@@ -3,15 +3,19 @@
 //!
 //! The 2026-07-28 transport mirrors the JSON-RPC `method` into `Mcp-Method` and
 //! `params.name` / `params.uri` into `Mcp-Name`, and requires the server to
-//! reject a request whose headers disagree with its body. The module never reads
-//! the body, so the headers are only as good as the upstream's check, and only
-//! the operator can vouch for that: the client picks `MCP-Protocol-Version`,
-//! and an older or lax upstream skips the check whatever the client claims. So
-//! the headers are trusted only when the operator declares that the upstream
-//! validates them, and the client's version must also name a revision that
-//! requires the check. Anything else fails closed: a request we cannot tie to a
-//! tool must not reach the upstream for free, and must not be sold at a price
-//! that may belong to a cheaper tool.
+//! reject a request whose headers disagree with its body. For such a request the
+//! module does not read the body, so the headers are only as good as the
+//! upstream's check, and only the operator can vouch for that: the client picks
+//! `MCP-Protocol-Version`, and an older or lax upstream skips the check whatever
+//! the client claims. So the headers are trusted only when the operator declares
+//! that the upstream validates them, and the client's version must also name a
+//! revision that requires the check. Anything else fails closed: a request we
+//! cannot tie to a tool must not reach the upstream for free, and must not be
+//! sold at a price that may belong to a cheaper tool.
+//!
+//! A client older than the mirrored headers is the exception, on a location
+//! that opts in with `l402_mcp_legacy`: its request is decided from the body
+//! itself by [`classify_body`].
 
 use base64::Engine;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -314,7 +318,17 @@ pub fn classify_body(
     charged: &[String],
     tools: &[(String, McpToolPrice)],
 ) -> (McpDecision, Option<String>) {
-    let mut de = serde_json::Deserializer::from_slice(body);
+    // The scan skips values it has no use for (`arguments`, for one) without
+    // decoding them, and serde_json does not check the UTF-8 of a string it
+    // skips. So the whole body is checked first: a stray byte anywhere is a
+    // parse error, as it is for a parser that decodes everything.
+    let Ok(text) = std::str::from_utf8(body) else {
+        return (
+            bad_body(JSONRPC_PARSE_ERROR, "the body is not valid UTF-8"),
+            None,
+        );
+    };
+    let mut de = serde_json::Deserializer::from_str(text);
     let mut scan = match de.deserialize_any(TopVisitor).and_then(|top| {
         de.end()?;
         Ok(top)
@@ -997,6 +1011,26 @@ mod tests {
             bad_code(&classify_body(&utf16, &tools_only(), &[]).0),
             Some(JSONRPC_PARSE_ERROR)
         );
+    }
+
+    #[test]
+    fn body_with_an_invalid_utf8_byte_anywhere_is_refused() {
+        // 0xFF is never valid UTF-8. Inside `arguments` the scan skips the
+        // string without decoding it, so only a check of the whole body
+        // catches it.
+        let in_arguments = b"{\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{\"q\":\"\xff\"}}}";
+        let in_skipped_key = b"{\"method\":\"tools/list\",\"extra\":\"\xff\"}";
+        for bytes in [&in_arguments[..], &in_skipped_key[..]] {
+            assert_eq!(
+                bad_code(&classify_body(bytes, &tools_only(), &[]).0),
+                Some(JSONRPC_PARSE_ERROR),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        // The same call with a valid multi-byte character still passes.
+        let valid = "{\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{\"q\":\"\u{00e9}\"}}}";
+        assert_eq!(bad_code(&body(valid)), None, "{valid}");
     }
 
     #[test]

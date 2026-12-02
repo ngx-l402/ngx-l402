@@ -987,6 +987,70 @@ fn keyset_infos(keysets: &[cdk::nuts::KeySet]) -> Vec<cdk::nuts::KeySetInfo> {
         .collect()
 }
 
+// One limiter per worker: when a token names a keyset we don't know, the
+// keysets are refetched from the mint at most once a minute per (mint, unit).
+static KEYSET_REFRESH: OnceLock<std::sync::Mutex<ngx_l402_core::KeysetRefreshLimiter>> =
+    OnceLock::new();
+
+/// Resolve a token's proofs against the wallet's keysets, returning both.
+///
+/// The keysets come from the cache, or the wallet database after a restart,
+/// and cdk trusts what it loads from the database for the full cache TTL. If
+/// the mint has switched keysets since they were saved, a token from the new
+/// keyset names a short id that matches nothing (#211). So when resolution
+/// fails, the keysets are refetched from the mint once and the token is tried
+/// again; only then is it a bad credential. The usual path is unchanged and
+/// makes no network call for a keyset we already know.
+///
+/// Anyone can send a token naming a made-up keyset, so the refetch is
+/// throttled per mint: a stream of bogus tokens costs the mint at most one
+/// request a minute from each worker.
+async fn resolve_token_proofs(
+    wallet: &cdk::wallet::Wallet,
+    token: &cdk::nuts::Token,
+) -> Result<(Vec<cdk::nuts::KeySet>, cdk::nuts::Proofs), CashuError> {
+    use cdk::wallet::types::KeysetLoadPolicy;
+
+    let keysets = wallet
+        .keysets(KeysetLoadPolicy::CacheThenNetwork)
+        .await
+        .map_err(|e| CashuError::Internal(format!("Failed to load keysets: {}", e)))?;
+    let first_err = match token.proofs(&keyset_infos(&keysets)) {
+        Ok(proofs) => return Ok((keysets, proofs)),
+        Err(e) => e,
+    };
+
+    let limiter_key = format!("{}|{}", wallet.mint_url, wallet.unit);
+    let may_refresh = KEYSET_REFRESH
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .try_acquire(&limiter_key, std::time::Instant::now());
+    if !may_refresh {
+        return Err(CashuError::BadCredential(format!(
+            "Failed to extract proofs: {}",
+            first_err
+        )));
+    }
+
+    info!(
+        "🔄 Token's keyset not in the cached list for {} ({}); refetching keysets from the mint",
+        wallet.mint_url, first_err
+    );
+    let keysets = wallet
+        .keysets(KeysetLoadPolicy::Refresh)
+        .await
+        .map_err(|e| CashuError::Internal(format!("Failed to refresh keysets: {}", e)))?;
+    let proofs = token
+        .proofs(&keyset_infos(&keysets))
+        .map_err(|e| CashuError::BadCredential(format!("Failed to extract proofs: {}", e)))?;
+    info!(
+        "✅ Token resolved after refetching keysets for {}",
+        wallet.mint_url
+    );
+    Ok((keysets, proofs))
+}
+
 fn get_lnurl_from_proof(proof: &cdk::nuts::Proof) -> Result<Option<String>, String> {
     // Without Redis no mapping was ever recorded, so the default address is
     // right. A configured Redis that can't be reached still holds the tenant's
@@ -1457,13 +1521,7 @@ pub async fn verify_cashu_token(
     // is left. Caught here, a shortfall is the payer's 400; once the swap fails
     // it can only be a 500. A 1-sat token on a mint charging any input fee
     // leaves nothing.
-    let keysets = wallet
-        .keysets(Default::default())
-        .await
-        .map_err(|e| CashuError::Internal(format!("Failed to load keysets: {}", e)))?;
-    let proofs = token_decoded
-        .proofs(&keyset_infos(&keysets))
-        .map_err(|e| CashuError::BadCredential(format!("Failed to extract proofs: {}", e)))?;
+    let (_, proofs) = resolve_token_proofs(&wallet, &token_decoded).await?;
     let input_fee = wallet
         .get_proofs_fee(&proofs)
         .await
@@ -1561,12 +1619,10 @@ async fn receive_for_tenant(
     use cdk::nuts::State;
     use cdk::types::ProofInfo;
 
-    let keysets = wallet
-        .keysets(Default::default())
+    // Verification already resolved this token, refetching the keysets if it
+    // had to, so this reads the cache.
+    let (_, proofs) = resolve_token_proofs(wallet, token)
         .await
-        .map_err(|e| e.to_string())?;
-    let proofs = token
-        .proofs(&keyset_infos(&keysets))
         .map_err(|e| e.to_string())?;
     let fee = wallet
         .get_proofs_fee(&proofs)
@@ -1746,16 +1802,9 @@ pub async fn verify_cashu_token_p2pk(
         .await
         .map_err(CashuError::Internal)?;
 
-    // Keysets with their keys: cached, fetched from the mint once if not.
-    let keysets = wallet
-        .keysets(Default::default())
-        .await
-        .map_err(|e| CashuError::Internal(format!("Failed to load keysets: {}", e)))?;
-
-    // Extract proofs using keysets
-    let proofs = token_decoded
-        .proofs(&keyset_infos(&keysets))
-        .map_err(|e| CashuError::BadCredential(format!("Failed to extract proofs: {}", e)))?;
+    // Keysets with their keys (cached, fetched from the mint if not, refetched
+    // if the token names a keyset we don't know), and the token's proofs.
+    let (keysets, proofs) = resolve_token_proofs(&wallet, &token_decoded).await?;
 
     // Compute a canonical replay key from sorted proof Y-values so that
     // re-encoding the same proofs into a different token string cannot bypass

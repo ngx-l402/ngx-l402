@@ -2135,6 +2135,10 @@ struct McpRequestHeaders {
     /// it: an older client is read from its body and these headers are not
     /// consulted.
     undecodable: Option<&'static str>,
+    /// A `Content-Encoding` other than `identity`. The body classifier reads
+    /// the bytes as sent, while an upstream may inflate them first
+    /// (body-parser does), so an encoded body from an older client is refused.
+    encoded: bool,
 }
 
 impl McpRequestHeaders {
@@ -2164,8 +2168,15 @@ unsafe fn mcp_request_headers(
     let req = unsafe { Request::from_ngx_http_request(request) };
     let (mut method, mut name, mut version) = (Vec::new(), Vec::new(), Vec::new());
     let mut undecodable = None;
+    let mut encoded = false;
     for (k, v) in req.headers_in_iterator() {
         let Ok(k) = k.to_str() else { continue };
+        if k.eq_ignore_ascii_case("content-encoding") {
+            encoded |= !v
+                .to_str()
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("identity"));
+            continue;
+        }
         let (slot, mirrored) = if k.eq_ignore_ascii_case("mcp-method") {
             (&mut method, Some("Mcp-Method"))
         } else if k.eq_ignore_ascii_case("mcp-name") {
@@ -2194,6 +2205,7 @@ unsafe fn mcp_request_headers(
         name,
         version,
         undecodable,
+        encoded,
     })
 }
 
@@ -2497,15 +2509,45 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         && matches!(&mcp_headers, Some(Ok(h))
             if ngx_l402_core::mcp_source(&h.view()) == Ok(McpSource::Body));
     // Those clients also hold a session: a `GET` opens its event stream and a
-    // `DELETE` ends it. Neither carries a call, so both pass.
+    // `DELETE` ends it. Neither carries a call, so both pass, but only with an
+    // empty body: an upstream that parses the body whatever the method would
+    // otherwise run a call in one for free. The body is read rather than
+    // judged from `Content-Length` and `Transfer-Encoding`, because an HTTP/2
+    // or HTTP/3 request can carry one with neither.
     if mcp_from_body && (method == NGX_HTTP_GET || method == NGX_HTTP_DELETE) {
+        // SAFETY: `request` is the valid pointer nginx passed to this handler.
+        let empty = match unsafe { mcp_request_body(request) } {
+            McpBody::Pending => return NGX_DONE as isize,
+            McpBody::Failed(rc) => return rc,
+            McpBody::Ready(body) => body.is_empty(),
+            McpBody::TooLarge | McpBody::Unreadable => false,
+        };
+        if empty {
+            ngx_log_error!(
+                NGX_LOG_INFO,
+                log_ref,
+                "L402 MCP session {} from an older client; passing through",
+                method_caveat_value(method)
+            );
+            return NGX_DECLINED as isize;
+        }
         ngx_log_error!(
             NGX_LOG_INFO,
             log_ref,
-            "L402 MCP session {} from an older client; passing through",
+            "L402 MCP request rejected: {} from an older client carries a body",
             method_caveat_value(method)
         );
-        return NGX_DECLINED as isize;
+        // Shadow mode never blocks.
+        if dry_run {
+            return NGX_DECLINED as isize;
+        }
+        let body = ngx_l402_core::jsonrpc_error_body(
+            ngx_l402_core::JSONRPC_INVALID_REQUEST,
+            "Invalid request: a GET or DELETE carries no body",
+            None,
+        );
+        // SAFETY: `request` is the valid pointer nginx passed to this handler.
+        return unsafe { send_json_response(request, 400, body) };
     }
 
     // 2026-07-28 removed the GET stream and the DELETE that ended a session,
@@ -2539,6 +2581,25 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
 
     // The body of an older client's `POST`. nginx may still be reading it: the
     // handler then returns and runs again from the top once it is all here.
+    if mcp_from_body && matches!(&mcp_headers, Some(Ok(h)) if h.encoded) {
+        ngx_log_error!(
+            NGX_LOG_INFO,
+            log_ref,
+            "L402 MCP request rejected: an older client's body has a Content-Encoding other than identity"
+        );
+        // Shadow mode never blocks.
+        if dry_run {
+            return NGX_DECLINED as isize;
+        }
+        // RFC 9110 answers a content coding the server won't take with `415`.
+        let body = ngx_l402_core::jsonrpc_error_body(
+            ngx_l402_core::JSONRPC_INVALID_REQUEST,
+            "Invalid request: the body must not be content-encoded",
+            None,
+        );
+        // SAFETY: `request` is the valid pointer nginx passed to this handler.
+        return unsafe { send_json_response(request, 415, body) };
+    }
     let mcp_body = if mcp_from_body {
         // SAFETY: `request` is the valid pointer nginx passed to this handler.
         match unsafe { mcp_request_body(request) } {

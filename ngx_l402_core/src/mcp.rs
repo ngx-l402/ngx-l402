@@ -368,6 +368,15 @@ fn classify_scan(
         Field::Other => return bad_body(JSONRPC_INVALID_REQUEST, "method is not a string"),
         Field::Str(m) => m,
     };
+    // A parser that keeps strings NUL-terminated reads `tools/call\u0000` as
+    // `tools/call`, so a method with a control character is refused rather
+    // than passed as one that isn't charged.
+    if method.chars().any(char::is_control) {
+        return bad_body(
+            JSONRPC_INVALID_REQUEST,
+            "method contains control characters",
+        );
+    }
     if !charged.contains(&method) {
         return McpDecision::Free;
     }
@@ -468,6 +477,11 @@ enum Top {
 fn key_problem(key: &str, seen: &mut HashSet<String>, reserved: &[&str]) -> Option<&'static str> {
     if !key.is_ascii() {
         return Some("a key is not ASCII");
+    }
+    // `method\u0000` is `method` to a parser that keeps strings
+    // NUL-terminated.
+    if key.chars().any(char::is_control) {
+        return Some("a key contains control characters");
     }
     let lower = key.to_ascii_lowercase();
     if reserved.contains(&lower.as_str()) && key != lower {
@@ -970,6 +984,14 @@ mod tests {
             // Unicode case folding: U+017F folds to `s`, U+212A to `k`.
             "{\"method\":\"tools/call\",\"params\":{\"name\":\"ping\"},\"param\u{17f}\":{\"name\":\"summarize\"}}",
             "{\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"n\u{e4}me\":\"x\"}}",
+            // A NUL escape: cJSON and other parsers that keep strings
+            // NUL-terminated stop reading at it.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call\u0000","params":{"name":"summarize"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method\u0000":"tools/call","method":"tools/list","params":{"name":"summarize"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name\u0000":"summarize","name":"ping"}}"#,
+            // Other control characters in a method or a key.
+            r#"{"method":"tools/call\n","params":{"name":"summarize"}}"#,
+            r#"{"method":"tools/call","params\t":{"name":"summarize"},"params":{"name":"ping"}}"#,
         ] {
             assert_eq!(
                 bad_code(&body(json)),

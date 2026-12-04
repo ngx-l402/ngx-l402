@@ -244,13 +244,15 @@ unchanged.
 
 | Request from an older client | Result |
 |---|---|
-| `GET` (the session's event stream) or `DELETE` (ending the session) | Passes through free |
+| `GET` (the session's event stream) or `DELETE` (ending the session), with an empty body | Passes through free |
+| `GET` or `DELETE` with a body | `400` (`-32600`) |
 | A method not in `l402_mcp_charge` (`initialize`, `tools/list`, a notification) | Passes through free |
 | A response to the server (no `method`) | Passes through free |
 | `tools/call` for a tool listed `free` | Passes through free |
 | `tools/call` for any other tool | Charged at that tool's price |
 | A body that can't be read one way only (below) | `400` |
 | A body nginx spooled to disk (see [Body size](#body-size)) | `413` |
+| A `Content-Encoding` other than `identity` | `415` (`-32600`) |
 
 **The challenge is a JSON-RPC error response, not a `402`.** An older client
 reads an HTTP `402` as a broken connection, and some end the whole session on
@@ -260,6 +262,20 @@ the request's `id`. The `WWW-Authenticate` header is still sent. A client that
 can pay retries the same call with `Authorization: L402 <macaroon>:<preimage>`;
 one that can't shows its user "Payment required to call …" and carries on. A
 call sent without an `id` can't be answered that way and gets the `402`.
+
+**How a paying client recognises it.** The status alone doesn't: a `200` is
+also what a call that went through gets. A client that pays must look for
+either of these on a `200`, which a call that reached the upstream never has:
+
+- a `WWW-Authenticate` header starting with `L402`, the same header a `402`
+  carries;
+- a JSON-RPC `error` with code `402`, whose `data` holds the invoice and the
+  macaroon.
+
+A token the module refuses (spent, expired, or bought for another tool) still
+gets the plain `401`, as on any L402 location. Only a client that already speaks
+L402 sends a token, and such a client reads the HTTP status; an MCP client that
+can't pay never reaches it.
 
 **What is refused.** The upstream parses the same body with its own JSON
 parser. If the two could disagree about the method or the name, a call could be
@@ -272,6 +288,7 @@ a guess:
 | A batch array, or any value that isn't one object | `-32600` |
 | A key that appears twice in the request object or in `params` | `-32600` |
 | `method`, `params`, `name` or `uri` in another letter case, or a non-ASCII key next to them | `-32600` |
+| A control character (`\u0000` included) in `method` or in a key of the request object or of `params` | `-32600` |
 | A charged call whose `params` isn't an object, or whose name isn't a non-empty string | `-32602` |
 
 These limits apply to the request object and to `params` of a charged call.

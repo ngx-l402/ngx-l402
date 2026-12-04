@@ -397,6 +397,11 @@ for m in GET DELETE; do
     check "$status" 200 "$m from an older client passes"
     status=$(curl_in -X "$m" -H "$V" -o /dev/null -w '%{http_code}' http://127.0.0.1:8002/mcp-legacy)
     check "$status" 405 "$m from a 2026-07-28 client is still refused"
+    # An upstream that parses the body whatever the method would run the call.
+    read -r status body < <(curl_in -X "$m" -H "$O" -H 'Content-Type: application/json' \
+        --data-binary "$(call summarize)" -w ' %{http_code}' http://127.0.0.1:8002/mcp-legacy |
+        awk '{status=$NF; $NF=""; print status, $0}')
+    check "$status $(jq -r '.error.code' <<<"$body")" "400 -32600" "$m from an older client with a body is refused"
 done
 status=$(curl_in -X PUT -H "$O" -o /dev/null -w '%{http_code}' http://127.0.0.1:8002/mcp-legacy)
 check "$status" 405 "PUT is refused"
@@ -412,6 +417,10 @@ bad_body '{"method":"tools/call","params":{"name":"ping","name":"summarize"}}' -
 bad_body '{"method":"tools/list","method":"tools/call","params":{"name":"summarize"}}' -32600 "a duplicate method is refused"
 bad_body '{"method":"tools/list","Method":"tools/call","params":{"name":"summarize"}}' -32600 "a key in another letter case is refused"
 bad_body "[$(call ping),$(call summarize)]" -32600 "a batch is refused"
+# A parser that keeps strings NUL-terminated reads each of these as a call to summarize.
+bad_body '{"jsonrpc":"2.0","id":1,"method":"tools/call\u0000","params":{"name":"summarize"}}' -32600 "a NUL escape in the method is refused"
+bad_body '{"jsonrpc":"2.0","id":1,"method\u0000":"tools/call","method":"tools/list","params":{"name":"summarize"}}' -32600 "a NUL escape in a key is refused"
+bad_body '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name\u0000":"summarize","name":"ping"}}' -32600 "a NUL escape in a params key is refused"
 bad_body '{"method":"tools/call","params":{}}' -32602 "a call without a name is refused"
 bad_body '{"method":"tools/call"' -32700 "a body that is not JSON is refused"
 bad_body '' -32700 "an empty body is refused"
@@ -419,6 +428,11 @@ bad_body '' -32700 "an empty body is refused"
 read -r status body < <(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"q":"\xff"}}}' |
     post_raw /mcp-legacy "$O")
 check "$status $(jq -r '.error.code' <<<"$body")" "400 -32700" "a byte that is not UTF-8 inside arguments is refused"
+# The scan reads the bytes as sent, while an upstream may inflate them first.
+read -r status body < <(postb /mcp-legacy "$(call ping)" "$O" 'Content-Encoding: gzip')
+check "$status $(jq -r '.error.code' <<<"$body")" "415 -32600" "a content-encoded body is refused"
+read -r status body < <(postb /mcp-legacy "$(call ping)" "$O" 'Content-Encoding: identity')
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "Content-Encoding: identity is read as usual"
 pad=$(printf 'x%.0s' $(seq 1 4000))
 big='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"pad":"'$pad'"}}}'
 read -r status body < <(postb /mcp-legacy "$big" "$O")

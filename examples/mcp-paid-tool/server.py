@@ -94,9 +94,13 @@ def call_paid_api(path: str, method: str = "GET", body: str = "") -> str:
     data = body or None
 
     resp = session.request(method, url, headers=headers, data=data, timeout=60)
-    if resp.status_code == 200:
+    # An `l402_mcp_legacy` location answers an older MCP client's unpaid call
+    # with a `200` that still carries the L402 challenge, so the header, not
+    # the status alone, says whether payment is due.
+    challenged = resp.headers.get("WWW-Authenticate", "").startswith("L402")
+    if resp.status_code == 200 and not challenged:
         return resp.text
-    if resp.status_code != 402:
+    if resp.status_code not in (200, 402):
         return f"error: HTTP {resp.status_code}: {resp.text[:500]}"
 
     macaroon, invoice = _parse_challenge(resp.headers.get("WWW-Authenticate", ""))

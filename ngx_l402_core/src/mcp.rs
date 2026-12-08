@@ -377,6 +377,15 @@ fn classify_scan(
             "method contains control characters",
         );
     }
+    // `Tools/Call` is not a charged method here, but an upstream that matches
+    // methods ignoring case would run it, so it is refused, as a key in
+    // another letter case is.
+    if !charged.contains(&method) && charged.iter().any(|c| c.eq_ignore_ascii_case(&method)) {
+        return bad_body(
+            JSONRPC_INVALID_REQUEST,
+            "method differs from a charged method only in letter case",
+        );
+    }
     if !charged.contains(&method) {
         return McpDecision::Free;
     }
@@ -992,6 +1001,9 @@ mod tests {
             // Other control characters in a method or a key.
             r#"{"method":"tools/call\n","params":{"name":"summarize"}}"#,
             r#"{"method":"tools/call","params\t":{"name":"summarize"},"params":{"name":"ping"}}"#,
+            // A charged method in another letter case.
+            r#"{"method":"Tools/Call","params":{"name":"summarize"}}"#,
+            r#"{"method":"TOOLS/CALL","params":{"name":"summarize"}}"#,
         ] {
             assert_eq!(
                 bad_code(&body(json)),

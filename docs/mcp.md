@@ -289,6 +289,7 @@ a guess:
 | A key that appears twice in the request object or in `params` | `-32600` |
 | `method`, `params`, `name` or `uri` in another letter case, or a non-ASCII key next to them | `-32600` |
 | A control character (`\u0000` included) in `method` or in a key of the request object or of `params` | `-32600` |
+| A `method` that matches a charged method only when letter case is ignored, such as `Tools/Call` | `-32600` |
 | A charged call whose `params` isn't an object, or whose name isn't a non-empty string | `-32602` |
 
 These limits apply to the request object and to `params` of a charged call.

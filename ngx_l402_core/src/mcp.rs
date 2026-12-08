@@ -291,6 +291,39 @@ fn name_key(method: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a `Content-Type` value lets [`classify_body`] read the body as the
+/// upstream will: `application/json`, optionally with `charset=utf-8`, and no
+/// other parameter. The scan reads the bytes as UTF-8, while body-parser
+/// decodes them with the declared charset first and accepts any `utf-*`,
+/// `utf-7` included, so a body can name one tool to the scan and another to
+/// the upstream.
+pub fn json_content_type(value: &str) -> bool {
+    let mut parts = value.split(';');
+    let media = parts.next().unwrap_or("").trim();
+    if !media.eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    let mut charset = false;
+    for param in parts {
+        let Some((key, val)) = param.split_once('=') else {
+            return false;
+        };
+        let val = val.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(val);
+        if charset
+            || !key.trim().eq_ignore_ascii_case("charset")
+            || !val.eq_ignore_ascii_case("utf-8")
+        {
+            return false;
+        }
+        charset = true;
+    }
+    true
+}
+
 /// Decide a request from its JSON-RPC body, for a client older than the
 /// mirrored headers. `charged` and `tools` are as in [`classify`].
 ///
@@ -376,6 +409,12 @@ fn classify_scan(
             JSONRPC_INVALID_REQUEST,
             "method contains control characters",
         );
+    }
+    // Go's `strings.EqualFold`, JS `toUpperCase()` and Python's `casefold()`
+    // read `tool\u{17f}/call` as `tools/call`, so a method that isn't ASCII is
+    // refused, as a key that isn't ASCII is.
+    if !method.is_ascii() {
+        return bad_body(JSONRPC_INVALID_REQUEST, "method is not ASCII");
     }
     // `Tools/Call` is not a charged method here, but an upstream that matches
     // methods ignoring case would run it, so it is refused, as a key in
@@ -978,6 +1017,33 @@ mod tests {
     }
 
     #[test]
+    fn only_json_in_utf8_is_classified_from_the_body() {
+        for ok in [
+            "application/json",
+            "Application/JSON",
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+            "application/json; charset=\"utf-8\"",
+        ] {
+            assert!(json_content_type(ok), "{ok}");
+        }
+        for refused in [
+            "",
+            "text/plain",
+            "application/json-seq",
+            "application/x-www-form-urlencoded",
+            "application/json; charset=utf-7",
+            "application/json; charset=utf-16",
+            "application/json; charset=iso-8859-1",
+            "application/json; charset=utf-8; charset=utf-7",
+            "application/json; charset",
+            "application/json; boundary=x",
+        ] {
+            assert!(!json_content_type(refused), "{refused}");
+        }
+    }
+
+    #[test]
     fn body_parsers_could_read_differently_is_refused() {
         // Each of these names the free tool to one parser and a paid one, or a
         // charged method, to another.
@@ -1004,6 +1070,9 @@ mod tests {
             // A charged method in another letter case.
             r#"{"method":"Tools/Call","params":{"name":"summarize"}}"#,
             r#"{"method":"TOOLS/CALL","params":{"name":"summarize"}}"#,
+            // Unicode case folding: U+017F folds to `s`.
+            "{\"method\":\"tool\u{17f}/call\",\"params\":{\"name\":\"summarize\"}}",
+            "{\"method\":\"tools/c\u{e0}ll\",\"params\":{\"name\":\"summarize\"}}",
         ] {
             assert_eq!(
                 bad_code(&body(json)),

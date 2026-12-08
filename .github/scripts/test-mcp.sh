@@ -422,6 +422,7 @@ bad_body '{"jsonrpc":"2.0","id":1,"method":"tools/call\u0000","params":{"name":"
 bad_body '{"jsonrpc":"2.0","id":1,"method\u0000":"tools/call","method":"tools/list","params":{"name":"summarize"}}' -32600 "a NUL escape in a key is refused"
 bad_body '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name\u0000":"summarize","name":"ping"}}' -32600 "a NUL escape in a params key is refused"
 bad_body '{"jsonrpc":"2.0","id":1,"method":"Tools/Call","params":{"name":"summarize"}}' -32600 "a charged method in another letter case is refused"
+bad_body '{"jsonrpc":"2.0","id":1,"method":"tool\u017f/call","params":{"name":"summarize"}}' -32600 "a method that is not ASCII is refused"
 bad_body '{"method":"tools/call","params":{}}' -32602 "a call without a name is refused"
 bad_body '{"method":"tools/call"' -32700 "a body that is not JSON is refused"
 bad_body '' -32700 "an empty body is refused"
@@ -434,6 +435,22 @@ read -r status body < <(postb /mcp-legacy "$(call ping)" "$O" 'Content-Encoding:
 check "$status $(jq -r '.error.code' <<<"$body")" "415 -32600" "a content-encoded body is refused"
 read -r status body < <(postb /mcp-legacy "$(call ping)" "$O" 'Content-Encoding: identity')
 check "$status $(jq 'has("result")' <<<"$body")" "200 true" "Content-Encoding: identity is read as usual"
+# body-parser decodes the body with the declared charset, utf-7 included: this
+# body calls ping for the scan and summarize for an Express upstream.
+utf7='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"q":"+ACI-},+ACI-name+ACI-:+ACI-summarize+ACI-,+ACI-arguments+ACI-:{+ACI-q+ACI-:+ACI-"}}}'
+# post_ct <content-type> <body>: a POST from an older client with only that Content-Type line.
+post_ct() {
+    curl_in -X POST -H "$O" -H "Content-Type: $1" --data-binary "$2" -w ' %{http_code}' \
+        http://127.0.0.1:8002/mcp-legacy | awk '{status=$NF; $NF=""; print status, $0}'
+}
+read -r status body < <(post_ct 'application/json; charset=utf-7' "$utf7")
+check "$status $(jq -r '.error.code' <<<"$body")" "415 -32600" "a body declared as utf-7 is refused"
+read -r status body < <(postb /mcp-legacy "$utf7" "$O" 'Content-Type: application/json; charset=utf-7')
+check "$status $(jq -r '.error.code' <<<"$body")" "415 -32600" "a second Content-Type line declaring utf-7 is refused"
+read -r status body < <(post_ct 'text/plain' "$(call ping)")
+check "$status $(jq -r '.error.code' <<<"$body")" "415 -32600" "a body that is not declared as JSON is refused"
+read -r status body < <(post_ct 'application/json; charset=utf-8' "$(call ping)")
+check "$status $(jq 'has("result")' <<<"$body")" "200 true" "charset=utf-8 is read as usual"
 pad=$(printf 'x%.0s' $(seq 1 4000))
 big='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{"pad":"'$pad'"}}}'
 read -r status body < <(postb /mcp-legacy "$big" "$O")

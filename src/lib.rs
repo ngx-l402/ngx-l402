@@ -2139,6 +2139,11 @@ struct McpRequestHeaders {
     /// the bytes as sent, while an upstream may inflate them first
     /// (body-parser does), so an encoded body from an older client is refused.
     encoded: bool,
+    /// Every `Content-Type` line is `application/json`, optionally with
+    /// `charset=utf-8`, and there is at least one. The body classifier reads
+    /// UTF-8, while an upstream may decode the body with a declared charset
+    /// first (body-parser takes any `utf-*`, `utf-7` included).
+    json_utf8: bool,
 }
 
 impl McpRequestHeaders {
@@ -2169,12 +2174,18 @@ unsafe fn mcp_request_headers(
     let (mut method, mut name, mut version) = (Vec::new(), Vec::new(), Vec::new());
     let mut undecodable = None;
     let mut encoded = false;
+    let (mut content_types, mut json_utf8) = (0, true);
     for (k, v) in req.headers_in_iterator() {
         let Ok(k) = k.to_str() else { continue };
         if k.eq_ignore_ascii_case("content-encoding") {
             encoded |= !v
                 .to_str()
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("identity"));
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-type") {
+            content_types += 1;
+            json_utf8 &= v.to_str().is_ok_and(ngx_l402_core::mcp_json_content_type);
             continue;
         }
         let (slot, mirrored) = if k.eq_ignore_ascii_case("mcp-method") {
@@ -2206,6 +2217,7 @@ unsafe fn mcp_request_headers(
         version,
         undecodable,
         encoded,
+        json_utf8: json_utf8 && content_types > 0,
     })
 }
 
@@ -2595,6 +2607,24 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         let body = ngx_l402_core::jsonrpc_error_body(
             ngx_l402_core::JSONRPC_INVALID_REQUEST,
             "Invalid request: the body must not be content-encoded",
+            None,
+        );
+        // SAFETY: `request` is the valid pointer nginx passed to this handler.
+        return unsafe { send_json_response(request, 415, body) };
+    }
+    if mcp_from_body && matches!(&mcp_headers, Some(Ok(h)) if !h.json_utf8) {
+        ngx_log_error!(
+            NGX_LOG_INFO,
+            log_ref,
+            "L402 MCP request rejected: an older client's body is not declared as application/json in UTF-8"
+        );
+        // Shadow mode never blocks.
+        if dry_run {
+            return NGX_DECLINED as isize;
+        }
+        let body = ngx_l402_core::jsonrpc_error_body(
+            ngx_l402_core::JSONRPC_INVALID_REQUEST,
+            "Invalid request: the body must be sent as application/json in UTF-8",
             None,
         );
         // SAFETY: `request` is the valid pointer nginx passed to this handler.

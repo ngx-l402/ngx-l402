@@ -253,6 +253,7 @@ unchanged.
 | A body that can't be read one way only (below) | `400` |
 | A body nginx spooled to disk (see [Body size](#body-size)) | `413` |
 | A `Content-Encoding` other than `identity` | `415` (`-32600`) |
+| A `Content-Type` other than `application/json` (optionally `; charset=utf-8`), on any line, or none | `415` (`-32600`) |
 
 **The challenge is a JSON-RPC error response, not a `402`.** An older client
 reads an HTTP `402` as a broken connection, and some end the whole session on
@@ -290,6 +291,7 @@ a guess:
 | `method`, `params`, `name` or `uri` in another letter case, or a non-ASCII key next to them | `-32600` |
 | A control character (`\u0000` included) in `method` or in a key of the request object or of `params` | `-32600` |
 | A `method` that matches a charged method only when letter case is ignored, such as `Tools/Call` | `-32600` |
+| A `method` that is not ASCII, such as `tool\u017f/call` (U+017F folds to `s`) | `-32600` |
 | A charged call whose `params` isn't an object, or whose name isn't a non-empty string | `-32602` |
 
 These limits apply to the request object and to `params` of a charged call.
@@ -301,7 +303,8 @@ having to be valid UTF-8.
 `413` one that nginx spooled to a temporary file. When nginx does that depends
 on
 [`client_body_buffer_size`](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_buffer_size)
-(8k by default on x86-64, 16k on other 64-bit platforms), but that size is not
+(two memory pages by default: 8k with 4 KiB pages, as on x86-64 and most
+arm64 systems; 16k with 8 KiB pages), but that size is not
 an exact limit: a body sent with a `Content-Length` stays in memory up to about
 1.25 times it. The module does not compare lengths itself. Raise the buffer on
 the location if your tools take large arguments:
@@ -330,9 +333,10 @@ the same location serves.
 
 - **Older clients** (protocol versions before 2026-07-28) are refused, discovery
   included, unless the location sets [`l402_mcp_legacy on;`](#older-clients).
-  With it, batch requests (2025-03-26 only) are still refused, and the separate
-  `GET /sse` + `POST /messages` endpoints of the 2024-11-05 transport are not
-  covered by one location.
+  With it, batch requests (2025-03-26 only) are still refused. The 2024-11-05
+  HTTP+SSE transport (`GET /sse` + `POST /messages`) is not supported: its
+  client ignores the body of a `2xx` to its `POST` and waits for the result on
+  the event stream, so it never sees the `200` challenge and a paid call hangs.
 - **Retries are new calls.** A client that re-sends a `tools/call` — after an
   input-required result, or a dropped response stream — needs a new payment
   under the default replay check. MRTR retries carry a new JSON-RPC `id`, and

@@ -182,7 +182,7 @@ docker stop l402-nginx
 ## Specific Versions
 
 ```bash
-docker pull ghcr.io/ngx-l402/ngx-l402:<version>   # e.g. 1.4.0
+docker pull ghcr.io/ngx-l402/ngx-l402:<version>   # e.g. 1.4.1
 ```
 
 See the [available tags](https://github.com/orgs/ngx-l402/packages/container/package/ngx-l402).

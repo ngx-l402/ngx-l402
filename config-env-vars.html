@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d106ce22.js";
+            window.path_to_searchindex_js = "searchindex-f4cbe131.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-c240f234.js"></script>
@@ -427,7 +427,7 @@ Environment=L402_PERF_LOG=true
 </thead>
 <tbody>
 <tr><td><code>l402</code></td><td>boolean¹</td><td><code>off</code></td><td>Enable L402 protection for this location; nested locations inherit it, and <code>l402 off</code> in one of them leaves it free</td></tr>
-<tr><td><code>l402_amount_msat_default</code></td><td>integer</td><td>—</td><td>Price in millisatoshis (overridden by Redis dynamic pricing). Cashu payment requests carry a whole number of sats, so a sub-sat price is advertised rounded <strong>up</strong> while Lightning is charged exactly; the module warns at startup when the two diverge</td></tr>
+<tr><td><code>l402_amount_msat_default</code></td><td>integer</td><td>—</td><td>Price in millisatoshis (overridden by Redis dynamic pricing). Must be positive: <code>nginx -t</code> refuses <code>0</code>, a negative value or anything that isn’t a number. Cashu payment requests carry a whole number of sats, so a sub-sat price is advertised rounded <strong>up</strong> while Lightning is charged exactly; the module warns at startup when the two diverge</td></tr>
 <tr><td><code>l402_macaroon_timeout</code></td><td>integer (seconds)</td><td><code>0</code> (disabled)</td><td>Macaroon validity window; <code>0</code> = no expiry</td></tr>
 <tr><td><code>l402_lnurl_addr</code></td><td>string</td><td>—</td><td>Per-location LNURL address for multi-tenant setups</td></tr>
 <tr><td><code>l402_tenant_ref</code></td><td>tenant name</td><td>—</td><td>Pay this location’s revenue to a tenant defined with <code>l402_tenant</code>; see <a href="config-multi-tenant.html#named-tenants">config-multi-tenant.md</a></td></tr>

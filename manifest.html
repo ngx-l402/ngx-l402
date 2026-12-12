@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d106ce22.js";
+            window.path_to_searchindex_js = "searchindex-f4cbe131.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-c240f234.js"></script>
@@ -265,6 +265,10 @@ which payment backends are accepted — without any out-of-band integration.</p>
 <tr><td><code>routes[].lnurl_addr</code></td><td><code>l402_lnurl_addr</code></td><td>Per-route LNURL override for multi-tenant deployments.</td></tr>
 <tr><td><code>routes[].rate_limit</code></td><td><code>l402_invoice_rate_limit</code></td><td>Server-side invoice rate limit applied before challenge issuance.</td></tr>
 <tr><td><code>routes[].auto_detect_payment</code></td><td><code>l402_auto_detect_payment</code></td><td>When true, clients can omit the preimage and the server settles via node lookup.</td></tr>
+<tr><td><code>routes[].mcp</code></td><td><code>l402_mcp on</code></td><td>Present only on an <a href="./mcp.html">MCP route</a>; see below.</td></tr>
+<tr><td><code>routes[].mcp.charged_methods</code></td><td><code>l402_mcp_charge</code></td><td>The MCP methods that cost money. Every other method passes free.</td></tr>
+<tr><td><code>routes[].mcp.tools[]</code></td><td><code>l402_mcp_tool</code></td><td>Each listed tool: <code>name</code> and <code>price</code>.</td></tr>
+<tr><td><code>routes[].mcp.tools[].price</code></td><td><code>l402_mcp_tool</code></td><td><code>{"type": "static", "amount_msat": N}</code>, or <code>{"type": "free"}</code> for a tool listed <code>free</code>. A free tool has no <code>amount_msat</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -272,6 +276,38 @@ which payment backends are accepted — without any out-of-band integration.</p>
 the manifest emits the static default. Dynamic prices change per request
 and would require a Redis round-trip per route to render accurately;
 that’s out of scope for v1.</p>
+<h3 id="mcp-routes"><a class="header" href="#mcp-routes">MCP routes</a></h3>
+<p>A route with <code>l402_mcp on;</code> carries an <code>mcp</code> block, and its
+<code>caveats_required</code> adds the two caveats an MCP token is bound to:</p>
+<pre><code class="language-json">{
+  "path": "/mcp",
+  "price": { "type": "static", "amount_msat": 1000 },
+  "caveats_required": [
+    "RequestPath = /mcp",
+    "RequestMethod = &lt;METHOD&gt;",
+    "McpTool = &lt;NAME&gt;",
+    "McpMethod = &lt;MCP_METHOD&gt;"
+  ],
+  "mcp": {
+    "charged_methods": ["tools/call"],
+    "tools": [
+      { "name": "summarize", "price": { "type": "static", "amount_msat": 5000 } },
+      { "name": "ping", "price": { "type": "free" } }
+    ]
+  }
+}
+</code></pre>
+<ul>
+<li><code>tools</code> holds only the tools with an <code>l402_mcp_tool</code> line. It is not the
+server’s tool list: ask the server with <code>tools/list</code>, which is free.</li>
+<li>A tool that isn’t listed costs the route’s <code>price</code>, unless a Redis price
+applies to the call: the tool’s own key or the route’s. <code>price</code> is the
+static fallback, as described above.</li>
+<li>A tool with <code>"type": "free"</code> passes without payment under every method in
+<code>charged_methods</code>.</li>
+<li>As with <code>price</code>, a tool’s Redis price (<code>mcp-tool:&lt;path&gt;:&lt;tool&gt;</code>) is not
+reflected. The payment challenge always carries the price actually charged.</li>
+</ul>
 <hr>
 <h2 id="hiding-a-route"><a class="header" href="#hiding-a-route">Hiding a route</a></h2>
 <p>Operators may want certain paid routes to remain undiscoverable — private

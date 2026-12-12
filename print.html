@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-d106ce22.js";
+            window.path_to_searchindex_js = "searchindex-f4cbe131.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-c240f234.js"></script>
@@ -509,7 +509,7 @@ docker stop l402-nginx
 </code></pre>
 <hr>
 <h2 id="specific-versions"><a class="header" href="#specific-versions">Specific Versions</a></h2>
-<pre><code class="language-bash">docker pull ghcr.io/ngx-l402/ngx-l402:&lt;version&gt;   # e.g. 1.4.0
+<pre><code class="language-bash">docker pull ghcr.io/ngx-l402/ngx-l402:&lt;version&gt;   # e.g. 1.4.1
 </code></pre>
 <p>See the <a href="https://github.com/orgs/ngx-l402/packages/container/package/ngx-l402">available tags</a>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
@@ -831,7 +831,7 @@ Environment=L402_PERF_LOG=true
 </thead>
 <tbody>
 <tr><td><code>l402</code></td><td>boolean¹</td><td><code>off</code></td><td>Enable L402 protection for this location; nested locations inherit it, and <code>l402 off</code> in one of them leaves it free</td></tr>
-<tr><td><code>l402_amount_msat_default</code></td><td>integer</td><td>—</td><td>Price in millisatoshis (overridden by Redis dynamic pricing). Cashu payment requests carry a whole number of sats, so a sub-sat price is advertised rounded <strong>up</strong> while Lightning is charged exactly; the module warns at startup when the two diverge</td></tr>
+<tr><td><code>l402_amount_msat_default</code></td><td>integer</td><td>—</td><td>Price in millisatoshis (overridden by Redis dynamic pricing). Must be positive: <code>nginx -t</code> refuses <code>0</code>, a negative value or anything that isn’t a number. Cashu payment requests carry a whole number of sats, so a sub-sat price is advertised rounded <strong>up</strong> while Lightning is charged exactly; the module warns at startup when the two diverge</td></tr>
 <tr><td><code>l402_macaroon_timeout</code></td><td>integer (seconds)</td><td><code>0</code> (disabled)</td><td>Macaroon validity window; <code>0</code> = no expiry</td></tr>
 <tr><td><code>l402_lnurl_addr</code></td><td>string</td><td>—</td><td>Per-location LNURL address for multi-tenant setups</td></tr>
 <tr><td><code>l402_tenant_ref</code></td><td>tenant name</td><td>—</td><td>Pay this location’s revenue to a tenant defined with <code>l402_tenant</code>; see <a href="#named-tenants">config-multi-tenant.md</a></td></tr>
@@ -1304,6 +1304,7 @@ binds each <strong>tool call</strong> instead, without adding payment code to th
     l402_mcp_upstream_validates on;          # see "Trust model" below
     l402_amount_msat_default  1000;          # price of a tool without its own line
     l402_mcp_tool  summarize  5000;          # a tool with its own price
+    l402_mcp_tool  ping       free;          # a tool that costs nothing
     proxy_pass                http://mcp-server;
 }
 </code></pre>
@@ -1312,6 +1313,8 @@ binds each <strong>tool call</strong> instead, without adding payment code to th
 client can see what is for sale before paying.</li>
 <li><strong>Each tool has its own price.</strong> A tool without an <code>l402_mcp_tool</code> line costs
 the default, so a new tool is never free by accident.</li>
+<li><strong>A tool is free only when you say so.</strong> <code>l402_mcp_tool &lt;name&gt; free;</code> lets its
+calls pass unpaid; see <a href="#free-tools">Free tools</a>.</li>
 <li><strong>A token buys one tool.</strong> The macaroon carries <code>McpTool = &lt;name&gt;</code> and
 <code>McpMethod = &lt;method&gt;</code> next to the path and HTTP method, so a token bought
 for a cheap tool is rejected on an expensive one, and one bought for
@@ -1322,8 +1325,9 @@ that realm.</li>
 </ul>
 <hr>
 <h2 id="trust-model--read-this-first"><a class="header" href="#trust-model--read-this-first">Trust model — read this first</a></h2>
-<p>The module never reads the request body. It reads the tool from the headers the
-2026-07-28 Streamable HTTP transport mirrors from the body:</p>
+<p>For a 2026-07-28 client the module does not read the request body. It reads the
+tool from the headers the 2026-07-28 Streamable HTTP transport mirrors from the
+body:</p>
 <pre><code class="language-http">POST /mcp
 MCP-Protocol-Version: 2026-07-28
 Mcp-Method: tools/call
@@ -1336,14 +1340,18 @@ client from sending <code>Mcp-Name: search</code> and calling <code>summarize</c
 <ul>
 <li><strong>The upstream must implement 2026-07-28 or later</strong> and enforce the
 header/body check. Against a server that ignores the headers, a client can pay
-for the cheapest tool and run any other.</li>
+for the cheapest tool and run any other — or, when a tool is listed <code>free</code>,
+name that one and run any other without paying.</li>
 <li><strong>You declare that it does</strong> with <code>l402_mcp_upstream_validates on;</code>. The
 module can’t see whether the upstream checks, and the client’s
 <code>MCP-Protocol-Version</code> can’t vouch for it either, because the client chooses
 it. nginx refuses to start with <code>l402_mcp on</code> and no declaration.</li>
 <li>The client’s version is checked as well: the headers are trusted only when
 <code>MCP-Protocol-Version</code> is a real date, <code>2026-07-28</code> or later. Anything older is
-refused (see below).</li>
+refused (see below), unless <a href="#older-clients"><code>l402_mcp_legacy</code></a> is on: then
+it is read from the request body instead. The location still needs
+<code>l402_mcp_upstream_validates on;</code>, because 2026-07-28 clients on it are read
+from their headers as before, and <code>nginx -t</code> fails without it.</li>
 </ul>
 <hr>
 <h2 id="how-requests-are-handled"><a class="header" href="#how-requests-are-handled">How requests are handled</a></h2>
@@ -1356,6 +1364,7 @@ refused (see below).</li>
 <tr><td>Anything but <code>POST</code> (e.g. an older client’s <code>GET</code> stream or session <code>DELETE</code>)</td><td><code>405</code>, <code>Allow: POST</code></td></tr>
 <tr><td>A method not in <code>l402_mcp_charge</code> (e.g. <code>tools/list</code>)</td><td>Passes through free</td></tr>
 <tr><td><code>tools/call</code> with <code>Mcp-Name</code></td><td>Charged at that tool’s price; <code>402</code> until paid</td></tr>
+<tr><td><code>tools/call</code> with the <code>Mcp-Name</code> of a tool listed <code>free</code></td><td>Passes through free</td></tr>
 <tr><td>No <code>MCP-Protocol-Version</code></td><td><code>400</code>, <code>-32020</code></td></tr>
 <tr><td><code>MCP-Protocol-Version</code> older than <code>2026-07-28</code>, or not a revision date</td><td><code>400</code>, <code>-32022</code></td></tr>
 <tr><td>No <code>Mcp-Method</code></td><td><code>400</code></td></tr>
@@ -1365,6 +1374,9 @@ refused (see below).</li>
 </tbody>
 </table>
 </div>
+<p>With <code>l402_mcp_legacy on;</code>, a request with no <code>MCP-Protocol-Version</code>, or one
+older than <code>2026-07-28</code>, is handled by its body instead of the rows above; see
+<a href="#older-clients">Older clients</a>.</p>
 <p>Every other <code>400</code> carries a JSON-RPC error with code <code>-32020</code>
 (<code>HeaderMismatch</code>). An unsupported version gets <code>-32022</code>
 (<code>UnsupportedProtocolVersion</code>) with <code>data: {"supported": ["2026-07-28"], "requested": "…"}</code>, so a client that also speaks 2026-07-28 can retry with it.
@@ -1389,13 +1401,14 @@ which is checked before the <code>405</code>.</p>
 </thead>
 <tbody>
 <tr><td><code>l402_mcp on|off;</code></td><td>Price per tool. Needs <code>l402 on;</code> for the location, set there or inherited — nginx refuses to start otherwise.</td></tr>
-<tr><td><code>l402_mcp_tool &lt;name&gt; &lt;msat&gt;;</code></td><td>One tool’s price. Repeat per tool; the name is compared exactly with the decoded <code>Mcp-Name</code>.</td></tr>
+<tr><td><code>l402_mcp_tool &lt;name&gt; &lt;msat&gt;|free;</code></td><td>One tool’s price, or <code>free</code> to let it pass unpaid. Repeat per tool; the name is compared exactly with the decoded <code>Mcp-Name</code>.</td></tr>
 <tr><td><code>l402_mcp_charge &lt;method&gt;...;</code></td><td>Methods that cost money. Default <code>tools/call</code>. Also accepts <code>resources/read</code> (priced by URI) and <code>prompts/get</code>, the other methods that carry an <code>Mcp-Name</code>.</td></tr>
 <tr><td><code>l402_mcp_upstream_validates on|off;</code></td><td>Declares that the upstream rejects a request whose <code>Mcp-Method</code> / <code>Mcp-Name</code> disagree with its body. Required by <code>l402_mcp on</code>.</td></tr>
+<tr><td><code>l402_mcp_legacy on|off;</code></td><td>Also serve clients on protocol versions before 2026-07-28, by reading the method and the tool from the request body. Default <code>off</code>. See <a href="#older-clients">Older clients</a>.</td></tr>
 </tbody>
 </table>
 </div>
-<p>All four inherit into nested locations like the other <code>l402_*</code> directives.
+<p>All five inherit into nested locations like the other <code>l402_*</code> directives.
 Everything else — Cashu, auto-detect, rate limits, dry run, tenants, realms,
 <code>l402_indefinite_access</code> — works on an MCP location as on any other.</p>
 <hr>
@@ -1412,6 +1425,40 @@ and <code>-_.~/</code>:</p>
 <pre><code>SET mcp-tool:/mcp:summarize 8000
 SET "mcp-tool:/mcp:get%20weather" 2000     # tool "get weather"
 </code></pre>
+<hr>
+<h2 id="free-tools"><a class="header" href="#free-tools">Free tools</a></h2>
+<p>Some servers mix paid tools with free ones. List the free ones by name:</p>
+<pre><code class="language-nginx">location /mcp {
+    l402                      on;
+    l402_mcp                  on;
+    l402_mcp_upstream_validates on;
+    l402_amount_msat_default  21000;         # every tool not listed below
+    l402_mcp_tool  lookup     free;
+    l402_mcp_tool  status     free;
+    proxy_pass                http://mcp-server;
+}
+</code></pre>
+<ul>
+<li><strong>A free call is not a call priced at zero.</strong> It passes like <code>tools/list</code>:
+no token, no Redis lookup, no payment backend. It still needs the same valid
+headers as a charged call, and gets the same <code>400</code> without them.</li>
+<li><strong><code>free</code> is the only way.</strong> A price of <code>0</code> is refused by <code>nginx -t</code>, and a
+Redis price of <code>0</code> means “no Redis price”. Redis can’t make a tool free, and a
+Redis price for a tool listed <code>free</code> is ignored, so changing which tools are
+free takes a reload.</li>
+<li><strong>Everything else stays paid.</strong> There is no “free by default”: a tool the
+upstream adds later costs the default until you list it.</li>
+<li><strong>The name covers every charged method.</strong> With
+<code>l402_mcp_charge tools/call prompts/get;</code>, <code>l402_mcp_tool status free;</code> frees
+both the tool and the prompt named <code>status</code>.</li>
+<li><strong>A nested location that has its own <code>l402_mcp_tool</code> lines</strong> replaces the
+parent’s list, free tools included.</li>
+</ul>
+<p>Free tools are listed in the <a href="#mcp-routes">capability manifest</a>
+with <code>"price": {"type": "free"}</code>, next to the priced ones.</p>
+<p>A free tool raises the stakes of the <a href="#trust-model--read-this-first">trust model</a>:
+against an upstream that doesn’t reject a header/body mismatch, naming a free
+tool in <code>Mcp-Name</code> runs any tool for nothing.</p>
 <hr>
 <h2 id="the-402-response"><a class="header" href="#the-402-response">The 402 response</a></h2>
 <p>An unpaid tool call gets <code>402</code> with the usual <code>WWW-Authenticate: L402 …</code> header
@@ -1436,13 +1483,126 @@ body is a JSON-RPC error an MCP client can read:</p>
 outside the JSON-RPC server range (<code>-32768</code> to <code>-32000</code>), so the code is <code>402</code>.
 <code>-32002</code> would read as “resource not found” to MCP clients. <code>l402_payment_html</code> does not apply to MCP calls; they always get JSON.</p>
 <hr>
+<h2 id="older-clients"><a class="header" href="#older-clients">Older clients</a></h2>
+<p>Most MCP clients in use today speak a protocol version before 2026-07-28. They
+send no <code>Mcp-Method</code> or <code>Mcp-Name</code>, so on a plain <code>l402_mcp</code> location they are
+refused, discovery included. <code>l402_mcp_legacy on;</code> serves them too:</p>
+<pre><code class="language-nginx">location /mcp {
+    l402                        on;
+    l402_mcp                    on;
+    l402_mcp_upstream_validates on;
+    l402_mcp_legacy             on;
+    l402_amount_msat_default    21000;
+    l402_mcp_tool  lookup       free;
+    proxy_pass                  http://mcp-server;
+}
+</code></pre>
+<p><strong>Which requests.</strong> One with no <code>MCP-Protocol-Version</code> header (the first
+<code>initialize</code> of a session has none), or with a version before <code>2026-07-28</code>. A
+2026-07-28 client on the same location is read from its headers as before.</p>
+<p><strong>How they are read.</strong> nginx reads the request body, and the module takes the
+JSON-RPC <code>method</code> and <code>params.name</code> (<code>params.uri</code> for <code>resources/read</code>) from
+it. Prices, <code>free</code> tools, Redis and the token’s <code>McpTool</code> / <code>McpMethod</code> caveats
+then work exactly as for a newer client. The body goes on to the upstream
+unchanged.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Request from an older client</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code> (the session’s event stream) or <code>DELETE</code> (ending the session), with an empty body</td><td>Passes through free</td></tr>
+<tr><td><code>GET</code> or <code>DELETE</code> with a body</td><td><code>400</code> (<code>-32600</code>)</td></tr>
+<tr><td>A method not in <code>l402_mcp_charge</code> (<code>initialize</code>, <code>tools/list</code>, a notification)</td><td>Passes through free</td></tr>
+<tr><td>A response to the server (no <code>method</code>)</td><td>Passes through free</td></tr>
+<tr><td><code>tools/call</code> for a tool listed <code>free</code></td><td>Passes through free</td></tr>
+<tr><td><code>tools/call</code> for any other tool</td><td>Charged at that tool’s price</td></tr>
+<tr><td>A body that can’t be read one way only (below)</td><td><code>400</code></td></tr>
+<tr><td>A body nginx spooled to disk (see <a href="#body-size">Body size</a>)</td><td><code>413</code></td></tr>
+<tr><td>A <code>Content-Encoding</code> other than <code>identity</code></td><td><code>415</code> (<code>-32600</code>)</td></tr>
+<tr><td>A <code>Content-Type</code> other than <code>application/json</code> (optionally <code>; charset=utf-8</code>), on any line, or none</td><td><code>415</code> (<code>-32600</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>The challenge is a JSON-RPC error response, not a <code>402</code>.</strong> An older client
+reads an HTTP <code>402</code> as a broken connection, and some end the whole session on
+it. So an unpaid call is answered with HTTP <code>200</code> and the JSON-RPC error for
+that request: the body shown under <a href="#the-402-response">The 402 response</a>, plus
+the request’s <code>id</code>. The <code>WWW-Authenticate</code> header is still sent. A client that
+can pay retries the same call with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>;
+one that can’t shows its user “Payment required to call …” and carries on. A
+call sent without an <code>id</code> can’t be answered that way and gets the <code>402</code>.</p>
+<p><strong>How a paying client recognises it.</strong> The status alone doesn’t: a <code>200</code> is
+also what a call that went through gets. A client that pays must look for
+either of these on a <code>200</code>, which a call that reached the upstream never has:</p>
+<ul>
+<li>a <code>WWW-Authenticate</code> header starting with <code>L402</code>, the same header a <code>402</code>
+carries;</li>
+<li>a JSON-RPC <code>error</code> with code <code>402</code>, whose <code>data</code> holds the invoice and the
+macaroon.</li>
+</ul>
+<p>A token the module refuses (spent, expired, or bought for another tool) still
+gets the plain <code>401</code>, as on any L402 location. Only a client that already speaks
+L402 sends a token, and such a client reads the HTTP status; an MCP client that
+can’t pay never reaches it.</p>
+<p><strong>What is refused.</strong> The upstream parses the same body with its own JSON
+parser. If the two could disagree about the method or the name, a call could be
+priced as one tool and run as another, so such a body gets a <code>400</code> rather than
+a guess:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Body</th><th>JSON-RPC code</th></tr>
+</thead>
+<tbody>
+<tr><td>Not UTF-8 JSON, or anything after the JSON value (a byte-order mark and UTF-16 included)</td><td><code>-32700</code></td></tr>
+<tr><td>A batch array, or any value that isn’t one object</td><td><code>-32600</code></td></tr>
+<tr><td>A key that appears twice in the request object or in <code>params</code></td><td><code>-32600</code></td></tr>
+<tr><td><code>method</code>, <code>params</code>, <code>name</code> or <code>uri</code> in another letter case, or a non-ASCII key next to them</td><td><code>-32600</code></td></tr>
+<tr><td>A control character (<code>\u0000</code> included) in <code>method</code> or in a key of the request object or of <code>params</code></td><td><code>-32600</code></td></tr>
+<tr><td>A <code>method</code> that matches a charged method only when letter case is ignored, such as <code>Tools/Call</code></td><td><code>-32600</code></td></tr>
+<tr><td>A <code>method</code> that is not ASCII, such as <code>tool\u017f/call</code> (U+017F folds to <code>s</code>)</td><td><code>-32600</code></td></tr>
+<tr><td>A charged call whose <code>params</code> isn’t an object, or whose name isn’t a non-empty string</td><td><code>-32602</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>These limits apply to the request object and to <code>params</code> of a charged call.
+What a tool receives in <code>arguments</code> is not inspected, beyond the whole body
+having to be valid UTF-8.</p>
+<p><a id="body-size"></a>
+<strong>Body size.</strong> The module classifies a body only from memory, and refuses with
+<code>413</code> one that nginx spooled to a temporary file. When nginx does that depends
+on
+<a href="https://nginx.org/en/docs/http/ngx_http_core_module.html#client_body_buffer_size"><code>client_body_buffer_size</code></a>
+(two memory pages by default: 8k with 4 KiB pages, as on x86-64 and most
+arm64 systems; 16k with 8 KiB pages), but that size is not
+an exact limit: a body sent with a <code>Content-Length</code> stays in memory up to about
+1.25 times it. The module does not compare lengths itself. Raise the buffer on
+the location if your tools take large arguments:</p>
+<pre><code class="language-nginx">location /mcp {
+    # ...
+    client_body_buffer_size 1m;
+}
+</code></pre>
+<p><a href="https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size"><code>client_max_body_size</code></a>
+is a separate limit: nginx itself answers a larger body with <code>413</code> before the
+module sees it.</p>
+<p><strong>Trust.</strong> For these requests the module prices exactly what the upstream will
+run, so nothing depends on the upstream checking headers. It depends instead on
+the upstream routing by <code>MCP-Protocol-Version</code> the same way: a request without
+a 2026-07-28 version must be run from its body, never from an <code>Mcp-Name</code> header.
+<code>l402_mcp_upstream_validates on;</code> is still required, for the 2026-07-28 clients
+the same location serves.</p>
+<hr>
 <h2 id="limitations"><a class="header" href="#limitations">Limitations</a></h2>
 <ul>
 <li>
-<p><strong>Older clients</strong> (protocol versions before 2026-07-28) don’t send the
-headers and are refused, discovery included. Keep a separate plain
-<code>l402 on;</code> location for them if needed. Reading the body to support them is
-planned.</p>
+<p><strong>Older clients</strong> (protocol versions before 2026-07-28) are refused, discovery
+included, unless the location sets <a href="#older-clients"><code>l402_mcp_legacy on;</code></a>.
+With it, batch requests (2025-03-26 only) are still refused. The 2024-11-05
+HTTP+SSE transport (<code>GET /sse</code> + <code>POST /messages</code>) is not supported: its
+client ignores the body of a <code>2xx</code> to its <code>POST</code> and waits for the result on
+the event stream, so it never sees the <code>200</code> challenge and a paid call hangs.</p>
 </li>
 <li>
 <p><strong>Retries are new calls.</strong> A client that re-sends a <code>tools/call</code> — after an
@@ -1727,6 +1887,7 @@ every start. Include both files in your encrypted backups.</p>
   clang \
   libclang-dev \
   libc6-dev \
+  libpcre2-dev \
   zlib1g-dev \
   pkg-config \
   libssl-dev \
@@ -2100,6 +2261,10 @@ which payment backends are accepted — without any out-of-band integration.</p>
 <tr><td><code>routes[].lnurl_addr</code></td><td><code>l402_lnurl_addr</code></td><td>Per-route LNURL override for multi-tenant deployments.</td></tr>
 <tr><td><code>routes[].rate_limit</code></td><td><code>l402_invoice_rate_limit</code></td><td>Server-side invoice rate limit applied before challenge issuance.</td></tr>
 <tr><td><code>routes[].auto_detect_payment</code></td><td><code>l402_auto_detect_payment</code></td><td>When true, clients can omit the preimage and the server settles via node lookup.</td></tr>
+<tr><td><code>routes[].mcp</code></td><td><code>l402_mcp on</code></td><td>Present only on an <a href="#mcp-tool-pricing">MCP route</a>; see below.</td></tr>
+<tr><td><code>routes[].mcp.charged_methods</code></td><td><code>l402_mcp_charge</code></td><td>The MCP methods that cost money. Every other method passes free.</td></tr>
+<tr><td><code>routes[].mcp.tools[]</code></td><td><code>l402_mcp_tool</code></td><td>Each listed tool: <code>name</code> and <code>price</code>.</td></tr>
+<tr><td><code>routes[].mcp.tools[].price</code></td><td><code>l402_mcp_tool</code></td><td><code>{"type": "static", "amount_msat": N}</code>, or <code>{"type": "free"}</code> for a tool listed <code>free</code>. A free tool has no <code>amount_msat</code>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -2107,6 +2272,38 @@ which payment backends are accepted — without any out-of-band integration.</p>
 the manifest emits the static default. Dynamic prices change per request
 and would require a Redis round-trip per route to render accurately;
 that’s out of scope for v1.</p>
+<h3 id="mcp-routes"><a class="header" href="#mcp-routes">MCP routes</a></h3>
+<p>A route with <code>l402_mcp on;</code> carries an <code>mcp</code> block, and its
+<code>caveats_required</code> adds the two caveats an MCP token is bound to:</p>
+<pre><code class="language-json">{
+  "path": "/mcp",
+  "price": { "type": "static", "amount_msat": 1000 },
+  "caveats_required": [
+    "RequestPath = /mcp",
+    "RequestMethod = &lt;METHOD&gt;",
+    "McpTool = &lt;NAME&gt;",
+    "McpMethod = &lt;MCP_METHOD&gt;"
+  ],
+  "mcp": {
+    "charged_methods": ["tools/call"],
+    "tools": [
+      { "name": "summarize", "price": { "type": "static", "amount_msat": 5000 } },
+      { "name": "ping", "price": { "type": "free" } }
+    ]
+  }
+}
+</code></pre>
+<ul>
+<li><code>tools</code> holds only the tools with an <code>l402_mcp_tool</code> line. It is not the
+server’s tool list: ask the server with <code>tools/list</code>, which is free.</li>
+<li>A tool that isn’t listed costs the route’s <code>price</code>, unless a Redis price
+applies to the call: the tool’s own key or the route’s. <code>price</code> is the
+static fallback, as described above.</li>
+<li>A tool with <code>"type": "free"</code> passes without payment under every method in
+<code>charged_methods</code>.</li>
+<li>As with <code>price</code>, a tool’s Redis price (<code>mcp-tool:&lt;path&gt;:&lt;tool&gt;</code>) is not
+reflected. The payment challenge always carries the price actually charged.</li>
+</ul>
 <hr>
 <h2 id="hiding-a-route"><a class="header" href="#hiding-a-route">Hiding a route</a></h2>
 <p>Operators may want certain paid routes to remain undiscoverable — private

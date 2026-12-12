@@ -972,35 +972,28 @@ pub fn get_whitelisted_mints() -> Option<&'static HashSet<String>> {
     WHITELISTED_MINTS.get()
 }
 
-/// `Token::proofs` expands a v4 token's short keyset ids against
-/// `KeySetInfo`s, while the wallet hands out full `KeySet`s.
-fn keyset_infos(keysets: &[cdk::nuts::KeySet]) -> Vec<cdk::nuts::KeySetInfo> {
-    keysets
-        .iter()
-        .map(|k| cdk::nuts::KeySetInfo {
-            id: k.id,
-            unit: k.unit.clone(),
-            active: k.active.unwrap_or(false),
-            input_fee_ppk: k.input_fee_ppk,
-            final_expiry: k.final_expiry,
-        })
-        .collect()
-}
-
 // One limiter per worker: when a token names a keyset we don't know, the
 // keysets are refetched from the mint at most once a minute per (mint, unit).
 static KEYSET_REFRESH: OnceLock<std::sync::Mutex<ngx_l402_core::KeysetRefreshLimiter>> =
     OnceLock::new();
+
+fn refresh_limiter() -> std::sync::MutexGuard<'static, ngx_l402_core::KeysetRefreshLimiter> {
+    KEYSET_REFRESH
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Resolve a token's proofs against the wallet's keysets, returning both.
 ///
 /// The keysets come from the cache, or the wallet database after a restart,
 /// and cdk trusts what it loads from the database for the full cache TTL. If
 /// the mint has switched keysets since they were saved, a token from the new
-/// keyset names a short id that matches nothing (#211). So when resolution
-/// fails, the keysets are refetched from the mint once and the token is tried
-/// again; only then is it a bad credential. The usual path is unchanged and
-/// makes no network call for a keyset we already know.
+/// keyset names one we don't hold (#211). So when resolution fails, the
+/// keysets are refetched from the mint once and the token is tried again;
+/// only then is it a bad credential. Until the mint answers, the token may
+/// still be good, so that is a 500, not a 401. The usual path is unchanged
+/// and makes no network call for a keyset we already know.
 ///
 /// Anyone can send a token naming a made-up keyset, so the refetch is
 /// throttled per mint: a stream of bogus tokens costs the mint at most one
@@ -1010,39 +1003,61 @@ async fn resolve_token_proofs(
     token: &cdk::nuts::Token,
 ) -> Result<(Vec<cdk::nuts::KeySet>, cdk::nuts::Proofs), CashuError> {
     use cdk::wallet::types::KeysetLoadPolicy;
+    use ngx_l402_core::{known_keyset_proofs, KeysetRefresh};
 
     let keysets = wallet
         .keysets(KeysetLoadPolicy::CacheThenNetwork)
         .await
         .map_err(|e| CashuError::Internal(format!("Failed to load keysets: {}", e)))?;
-    let first_err = match token.proofs(&keyset_infos(&keysets)) {
+    let first_err = match known_keyset_proofs(token, &keysets) {
         Ok(proofs) => return Ok((keysets, proofs)),
         Err(e) => e,
     };
 
     let limiter_key = format!("{}|{}", wallet.mint_url, wallet.unit);
-    let may_refresh = KEYSET_REFRESH
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .try_acquire(&limiter_key, std::time::Instant::now());
-    if !may_refresh {
-        return Err(CashuError::BadCredential(format!(
-            "Failed to extract proofs: {}",
-            first_err
-        )));
+    let refresh = refresh_limiter().try_acquire(&limiter_key, std::time::Instant::now());
+    match refresh {
+        KeysetRefresh::Allowed => {}
+        KeysetRefresh::Throttled {
+            mint_answered: true,
+        } => {
+            return Err(CashuError::BadCredential(format!(
+                "Failed to extract proofs: {}",
+                first_err
+            )))
+        }
+        KeysetRefresh::Throttled {
+            mint_answered: false,
+        } => {
+            return Err(CashuError::Internal(format!(
+                "Keyset not cached; the last refetch failed or hasn't finished: {}",
+                first_err
+            )))
+        }
     }
 
     info!(
         "🔄 Token's keyset not in the cached list for {} ({}); refetching keysets from the mint",
         wallet.mint_url, first_err
     );
+    // `keysets(Refresh)` falls back to the stale cache when the mint can't be
+    // reached. `fetch_mint_info` runs the same refetch and returns the error.
+    match wallet.fetch_mint_info().await {
+        // Raised after the refetched keysets are saved.
+        Ok(_) | Err(cdk::Error::MintTimeExceedsTolerance) => {}
+        Err(e) => {
+            return Err(CashuError::Internal(format!(
+                "Failed to refresh keysets: {}",
+                e
+            )))
+        }
+    }
+    refresh_limiter().mark_answered(&limiter_key);
     let keysets = wallet
-        .keysets(KeysetLoadPolicy::Refresh)
+        .keysets(KeysetLoadPolicy::CacheOnly)
         .await
-        .map_err(|e| CashuError::Internal(format!("Failed to refresh keysets: {}", e)))?;
-    let proofs = token
-        .proofs(&keyset_infos(&keysets))
+        .map_err(|e| CashuError::Internal(format!("Failed to load keysets: {}", e)))?;
+    let proofs = known_keyset_proofs(token, &keysets)
         .map_err(|e| CashuError::BadCredential(format!("Failed to extract proofs: {}", e)))?;
     info!(
         "✅ Token resolved after refetching keysets for {}",

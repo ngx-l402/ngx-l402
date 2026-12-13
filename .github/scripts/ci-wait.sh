@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # CI readiness helpers.
 #
-# Integration steps used to `sleep <n>` and immediately assert, which is a bet
-# that startup finished within n seconds. On a loaded runner it often hasn't —
-# the assertion then fails hard and takes the whole job with it. These helpers
-# poll for the condition instead: they return as soon as it holds (usually much
-# faster than the old sleep) and only fail after a real timeout.
+# A `sleep <n>` followed by an immediate assert is a bet that startup finished
+# within n seconds. On a loaded runner it often hasn't — the assertion then
+# fails hard and takes the whole job with it. These helpers poll for the
+# condition instead: they return as soon as it holds (usually much faster than
+# a fixed sleep) and only fail after a real timeout.
 #
 # Usage:  source .github/scripts/ci-wait.sh
 

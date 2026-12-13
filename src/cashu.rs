@@ -781,9 +781,9 @@ pub fn initialize_cashu(db_url: &str) -> Result<(), String> {
 ///
 /// Uses the `url` crate so that equivalent URLs are treated as the same mint
 /// even when they differ in case, default ports, IPv6 formatting, or
-/// percent-encoding. Invalid inputs fall back to the previous naive behaviour
-/// (trim whitespace, strip trailing slashes, lowercase) so that the whitelist
-/// check never silently rejects malformed strings.
+/// percent-encoding. Invalid inputs fall back to plain text handling (trim
+/// whitespace, strip trailing slashes, lowercase) so that the whitelist check
+/// never silently rejects malformed strings.
 fn normalize_mint_url(url: &str) -> String {
     let trimmed = url.trim();
     match Url::parse(trimmed) {
@@ -992,8 +992,8 @@ fn refresh_limiter() -> std::sync::MutexGuard<'static, ngx_l402_core::KeysetRefr
 /// keyset names one we don't hold (#211). So when resolution fails, the
 /// keysets are refetched from the mint once and the token is tried again;
 /// only then is it a bad credential. Until the mint answers, the token may
-/// still be good, so that is a 500, not a 401. The usual path is unchanged
-/// and makes no network call for a keyset we already know.
+/// still be good, so that is a 500, not a 401. The usual path makes no
+/// network call for a keyset we already know.
 ///
 /// Anyone can send a token naming a made-up keyset, so the refetch is
 /// throttled per mint: a stream of bogus tokens costs the mint at most one
@@ -1619,11 +1619,11 @@ pub async fn verify_cashu_token(
 /// Receive a token in multi-tenant mode, mapping the proofs it produces.
 ///
 /// `Wallet::receive` swaps a token's proofs at the mint for new ones and
-/// returns only the amount, so the mapping used to be keyed on the spent input
-/// proofs and matched nothing redemption later looked up: every tenant's funds
-/// went to `LNURL_ADDRESS`. This is the same swap, asking for the whole amount
-/// back: `swap` returns those proofs reserved, so each is mapped before it
-/// becomes spendable.
+/// returns only the amount, so the mapping can be keyed only on the spent
+/// input proofs, and those match nothing redemption later looks up: every
+/// tenant's funds would go to `LNURL_ADDRESS`. This is the same swap, asking
+/// for the whole amount back: `swap` returns those proofs reserved, so each is
+/// mapped before it becomes spendable.
 async fn receive_for_tenant(
     wallet: &cdk::wallet::Wallet,
     token: &cdk::nuts::Token,
@@ -1686,7 +1686,7 @@ async fn receive_for_tenant(
     {
         Ok(Some(received)) => received,
         result => {
-            // Out of the sweep's reach, as before cdk 0.18: kept for reclaim.
+            // Out of the sweep's reach: kept for reclaim.
             let ys = proofs.ys().map_err(|e| e.to_string())?;
             if let Err(e) = wallet
                 .localstore

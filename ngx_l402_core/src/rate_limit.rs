@@ -4,9 +4,9 @@
 /// Build the Redis key for one (client, route) invoice-rate bucket.
 ///
 /// Both components are hashed, so the key length is fixed no matter what the
-/// client sends. Hashing only the path — as this once did — left the address
-/// half unbounded, and a multi-kilobyte header became a multi-kilobyte Redis
-/// key, one per distinct value.
+/// client sends. Hashing only the path would leave the address half
+/// unbounded, and a multi-kilobyte header would become a multi-kilobyte
+/// Redis key, one per distinct value.
 ///
 /// The two are separated by a NUL before hashing. Concatenating them directly
 /// would make `("ab", "c")` and `("a", "bc")` collide into one bucket, letting

@@ -762,7 +762,7 @@ mod tests {
 
     /// A failure inside showContent's own async chain (a network blip
     /// mid-download) must not leave the page stuck on "Verifying..." with
-    /// no feedback — that read as an indefinite hang with nothing to debug.
+    /// no feedback — that reads as an indefinite hang with nothing to debug.
     #[test]
     fn show_content_failures_are_not_silently_swallowed() {
         let html = render(true, false, None);

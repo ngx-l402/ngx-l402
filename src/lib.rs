@@ -1427,7 +1427,7 @@ pub struct ModuleConfig {
     // HTTP methods (uppercase) exempt from the paywall for this location, set via
     // `l402_exempt_methods HEAD;`. Exempt requests pass through unpaywalled — e.g.
     // an informational `HEAD` presence check that should not require payment.
-    // Empty = every method is paywalled as before.
+    // Empty = every method is paywalled.
     exempt_methods: Vec<String>,
     amount_msat: i64,
     macaroon_timeout: i64,
@@ -2941,12 +2941,12 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         _ => {}
     }
 
-    // RFC 9110 requires a 401 to carry a challenge, and every 401 the handler
-    // returns — bad macaroon, bad preimage, replay — had none, leaving clients
-    // with no stated way forward. Naming the scheme is a valid challenge and
-    // costs nothing; minting a fresh invoice for each failed credential is the
-    // expense `l402_invoice_rate_limit` exists to bound, so the client is told
-    // to retry unauthenticated for a full 402 challenge instead.
+    // RFC 9110 requires a 401 to carry a challenge, and a 401 without one —
+    // bad macaroon, bad preimage, replay — leaves clients with no stated way
+    // forward. Naming the scheme is a valid challenge and costs nothing;
+    // minting a fresh invoice for each failed credential is the expense
+    // `l402_invoice_rate_limit` exists to bound, so the client is told to
+    // retry unauthenticated for a full 402 challenge instead.
     if result == 401 {
         // SAFETY: `request` is non-null and valid for this handler's lifetime,
         // as guaranteed by nginx before invoking the handler.
@@ -5239,9 +5239,9 @@ pub unsafe extern "C" fn ngx_http_l402_mcp_charge_set(
 ///
 /// This is deliberately the *socket* address and never `X-Real-IP` or
 /// `X-Forwarded-For`. Those are set by the client unless a trusted proxy
-/// overwrites them, so keying the invoice rate limiter on one let anyone mint a
-/// fresh bucket per request (`curl -H "X-Real-IP: $RANDOM"`) and bypass the
-/// limit entirely.
+/// overwrites them, so keying the invoice rate limiter on one would let anyone
+/// mint a fresh bucket per request (`curl -H "X-Real-IP: $RANDOM"`) and bypass
+/// the limit entirely.
 ///
 /// Deployments behind a proxy get the real client address by configuring
 /// nginx's own realip module, which rewrites `connection->addr_text` before the

@@ -9,7 +9,7 @@
 //!
 //! If the shared zone is unavailable — registration or slab allocation failed —
 //! the active block falls back to a process-local [`static`], degrading to the
-//! old per-worker counts rather than crashing. The hot-path cost is identical
+//! per-worker counts rather than crashing. The hot-path cost is identical
 //! either way: a single relaxed `fetch_add` on a memory address.
 //!
 //! No label dimensions are used — per-route or per-backend granularity is
@@ -196,7 +196,7 @@ fn block() -> &'static MetricsBlock {
     let p = ACTIVE.load(Ordering::Acquire);
     if p.is_null() {
         // No shared block installed (registration/alloc failed): use the
-        // process-local fallback, i.e. the pre-#105 per-worker behaviour.
+        // process-local fallback, i.e. per-worker counts.
         &LOCAL_BLOCK
     } else {
         // SAFETY: a non-null ACTIVE was installed by `install_shared` with a

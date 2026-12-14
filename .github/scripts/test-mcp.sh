@@ -457,7 +457,7 @@ read -r status body < <(postb /mcp-legacy "$big" "$O")
 check "$status $(jq 'has("result")' <<<"$body")" "200 true" "a body nginx keeps in memory is read"
 read -r status body < <(postb /mcp-legacy-small "$big" "$O")
 check "$status $(jq -r '.error.code' <<<"$body")" "413 -32600" "a body nginx spools to disk is refused, not guessed at"
-# Without the directive an older client is refused as before.
+# Without the directive an older client is refused.
 read -r status body < <(postb /mcp "$(call ping)" "$O")
 check "$status $(jq -r '.error.code' <<<"$body")" "400 -32022" "without l402_mcp_legacy an older client is still refused"
 
@@ -500,8 +500,8 @@ expect_bad_conf "l402 on; l402_mcp on; $U l402_mcp_tool a 0;" "a non-positive to
 expect_bad_conf "l402 on; l402_mcp on; $U l402_mcp_legacy maybe;" "an l402_mcp_legacy value that is not on or off is rejected"
 expect_bad_conf "l402 on; l402_mcp on; $U l402_mcp_tool a FREE;" "a tool price that is neither an amount nor free is rejected"
 expect_bad_conf "l402 on; l402_mcp on; $U l402_mcp_tool a free; l402_mcp_tool a 10;" "a tool both free and priced is rejected"
-# The location default: a price nginx can't use used to be logged and dropped,
-# leaving the location to answer 500 or take its parent's price.
+# The location default: a price nginx can't use is rejected, because a
+# location left without a price answers 500 or takes its parent's price.
 expect_good_conf 'l402 on; l402_amount_msat_default 1000;' "a positive l402_amount_msat_default is accepted"
 expect_bad_conf 'l402 on; l402_amount_msat_default 0;' "l402_amount_msat_default 0 is rejected"
 expect_bad_conf 'l402 on; l402_amount_msat_default -5;' "a negative l402_amount_msat_default is rejected"

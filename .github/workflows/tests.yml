@@ -2371,8 +2371,8 @@ jobs:
           # anything: with a pool already built, pool.get() fails and the outage
           # path is reached either way. Restarting is what puts a worker in the
           # state where redis_pool() returns None with REDIS_URL still set — the
-          # case that used to be indistinguishable from "operator never
-          # configured Redis" and admitted with per-worker protection only.
+          # case that must be distinguished from "operator never configured
+          # Redis", which is admitted with per-worker protection only.
           docker stop redis
           docker restart nginx-lnd
           wait_http http://0.0.0.0:8000/ 200 90 || { docker start redis; docker logs nginx-lnd; exit 1; }
@@ -2450,9 +2450,10 @@ jobs:
           fi
           echo "PASS: Retry-After header present in 429 response"
 
-          # The bucket must key on the connection, never on a client-set header.
-          # Before this was fixed each fresh value minted a fresh bucket, so
-          # these two came back 402 and the limit was bypassable with one flag.
+          # The bucket must key on the connection, never on a client-set header:
+          # keying on the header would let each fresh value mint a fresh bucket,
+          # so these two would come back 402 and the limit would be bypassable
+          # with one flag.
           echo "Request 4, spoofed X-Real-IP (expect 429 - header ignored)..."
           r4=$(curl -s -w "\n%{http_code}" --max-time 30 \
             -H "X-Real-IP: 203.0.113.$((RANDOM % 254 + 1))" \
@@ -2547,12 +2548,11 @@ jobs:
 
           echo "Cashu token consumed successfully to access protected route."
 
-          # Poll for the redemption to land instead of a fixed sleep. With the
-          # extra P2PK/DB-regen/mnemonic tests now running earlier in this job
-          # (each restarting nginx-lnd and queuing tokens through the same
-          # automatic-redemption thread), a fixed interval+30s wait is no
-          # longer reliably enough — the actual melt has been observed landing
-          # several minutes later under CI load. Poll up to 5 minutes.
+          # Poll for the redemption to land instead of a fixed sleep.
+          # The extra P2PK/DB-regen/mnemonic tests earlier in this job
+          # make a fixed wait unreliable — the actual melt has been
+          # observed landing several minutes later under CI load.
+          # Poll up to 5 minutes.
           echo "Waiting up to 300s for redemption to increase the receiver channel balance..."
           FINAL_RECEIVER_LOCAL_BALANCE=$INITIAL_RECEIVER_LOCAL_BALANCE
           for i in $(seq 1 60); do

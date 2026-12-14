@@ -1,6 +1,6 @@
 # ngx_l402 — L402 Nginx Module
 
-[![Join us on Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/QYwcj2wuQ)
+[![Join us on Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/nYN6WBXJwd)
 
 An [L402](https://docs.lightning.engineering/the-lightning-network/l402) authentication module for Nginx that enables Lightning Network-based monetization for your REST APIs (HTTP/1 and HTTP/2).
 
@@ -106,7 +106,7 @@ Building something paid with Lightning, or thinking about it? Come hang out with
 - **Find something to work on.** A good place to start if you want to contribute.
 
 <p>
-  <a href="https://discord.gg/QYwcj2wuQ"><img alt="Join ngx_l402 on Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
+  <a href="https://discord.gg/nYN6WBXJwd"><img alt="Join ngx_l402 on Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white"></a>
 </p>
 
 ## Contributing

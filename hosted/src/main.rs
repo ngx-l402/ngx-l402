@@ -1,0 +1,879 @@
+//! ngx-l402-hosted: lets anyone put a Lightning paywall in front of their API
+//! on a shared ngx_l402 gateway, without running nginx themselves.
+//!
+//! Payments never touch this service: each API's invoices are created by its
+//! owner's own Lightning address (`l402_lnurl_addr`), so the gateway is
+//! non-custodial. This service only stores settings and writes nginx config.
+
+mod config;
+mod db;
+mod mcp;
+mod nginx;
+mod ratelimit;
+mod validate;
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use config::Config;
+use db::{ApiRecord, Db, Kind, Status, ToolPrice};
+use nginx::Applier;
+use rand::{Rng, RngCore};
+use ratelimit::Limiter;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use validate::Invalid;
+
+struct AppState {
+    cfg: Config,
+    db: Db,
+    nginx: Applier,
+    limiter: Limiter,
+    http: reqwest::Client,
+}
+
+type Shared = Arc<AppState>;
+
+// ---------------------------------------------------------------- errors
+
+enum ApiError {
+    Bad(String),
+    Unauthorized,
+    Forbidden(String),
+    NotFound,
+    TooMany,
+    Unavailable(String),
+    Internal,
+}
+
+impl From<Invalid> for ApiError {
+    fn from(e: Invalid) -> Self {
+        ApiError::Bad(e.0)
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!("internal error: {e:#}");
+        ApiError::Internal
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (code, msg) = match self {
+            ApiError::Bad(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "Missing or wrong manage token.".into(),
+            ),
+            ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "No API with that id.".into()),
+            ApiError::TooMany => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Try again later.".into(),
+            ),
+            ApiError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+            ApiError::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong on our side.".into(),
+            ),
+        };
+        (code, Json(serde_json::json!({ "error": msg }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+// ---------------------------------------------------------------- helpers
+
+const SLUG_ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+
+fn new_slug() -> String {
+    let mut rng = rand::thread_rng();
+    (0..8)
+        .map(|_| SLUG_ALPHABET[rng.gen_range(0..SLUG_ALPHABET.len())] as char)
+        .collect()
+}
+
+fn random_b64(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn hash_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+}
+
+fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    if st.cfg.trust_proxy {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+        {
+            return ip;
+        }
+    }
+    peer.ip()
+}
+
+fn rate_limit(st: &AppState, ip: IpAddr, bucket: &'static str, max: usize) -> ApiResult<()> {
+    if st.limiter.check(ip, bucket, max, Duration::from_secs(3600)) {
+        Ok(())
+    } else {
+        Err(ApiError::TooMany)
+    }
+}
+
+/// Load an API and check its manage token.
+fn authorize(st: &AppState, slug: &str, headers: &HeaderMap) -> ApiResult<ApiRecord> {
+    let token = bearer(headers).ok_or(ApiError::Unauthorized)?;
+    let api = st.db.get(slug)?.ok_or(ApiError::NotFound)?;
+    if !ct_eq(&hash_token(token), &api.manage_token_hash) {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(api)
+}
+
+fn admin(st: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    let Some(expected) = &st.cfg.admin_token else {
+        return Err(ApiError::NotFound);
+    };
+    match bearer(headers) {
+        Some(t) if ct_eq(t, expected) => Ok(()),
+        _ => Err(ApiError::Unauthorized),
+    }
+}
+
+/// Make one request to the upstream through the IP we will pin, so the owner
+/// finds out now (not from their users) if the gateway can't reach it.
+/// Any HTTP response counts as reachable, even a 404.
+async fn probe_upstream(up: &validate::Upstream, ip: IpAddr) -> Result<(), Invalid> {
+    let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .user_agent("ngx-l402-hosted/0.1 (reachability check)");
+    if !up.is_ip_literal() {
+        b = b.resolve(&up.host, SocketAddr::new(ip, up.port));
+    }
+    let client = b
+        .build()
+        .map_err(|_| Invalid("Internal error building HTTP client.".into()))?;
+    match client.get(up.url()).send().await {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_timeout() => Err(Invalid(format!(
+            "Timed out connecting to {}.",
+            up.authority()
+        ))),
+        Err(_) => Err(Invalid(format!(
+            "Couldn't connect to {}. Check the URL and that the API is publicly reachable.",
+            up.authority()
+        ))),
+    }
+}
+
+/// Check the tool prices an owner sent. Prices follow the same limits as the
+/// default price; `None` means free.
+fn validate_tools(tools: &[ToolPrice], cfg: &Config) -> ApiResult<Vec<ToolPrice>> {
+    if tools.len() > mcp::MAX_TOOLS {
+        return Err(ApiError::Bad(format!(
+            "Price at most {} tools; the rest cost the default price.",
+            mcp::MAX_TOOLS
+        )));
+    }
+    let mut out: Vec<ToolPrice> = Vec::with_capacity(tools.len());
+    for t in tools {
+        if !mcp::tool_name_ok(&t.name) {
+            return Err(ApiError::Bad(format!(
+                "The tool name {:?} can't be priced on its own: use letters, digits, _ - and . only.",
+                t.name.chars().take(40).collect::<String>()
+            )));
+        }
+        if out.iter().any(|o| o.name == t.name) {
+            return Err(ApiError::Bad(format!(
+                "The tool {} is listed twice.",
+                t.name
+            )));
+        }
+        let price = match t.price_sats {
+            Some(p) => Some(validate::validate_price(p, cfg)?),
+            None => None,
+        };
+        out.push(ToolPrice {
+            name: t.name.clone(),
+            price_sats: price,
+        });
+    }
+    Ok(out)
+}
+
+/// Every price an API can charge: its default and each tool's own.
+fn all_prices(default: i64, tools: &[ToolPrice]) -> Vec<i64> {
+    let mut p: Vec<i64> = tools.iter().filter_map(|t| t.price_sats).collect();
+    p.push(default);
+    p
+}
+
+/// Check the Lightning address can receive every price. Returns the normalised address.
+async fn check_ln_all(st: &AppState, addr: &str, prices: &[i64]) -> ApiResult<String> {
+    let info = validate::lookup_lightning_address(addr, &st.cfg, &st.http).await?;
+    for p in prices {
+        validate::check_price_fits(&info, *p)?;
+    }
+    Ok(info.address)
+}
+
+/// Parse, resolve and check an upstream of the given kind. For MCP, also
+/// read its tools and whether it checks MCP headers.
+async fn check_upstream_of(
+    st: &AppState,
+    kind: Kind,
+    url: &str,
+) -> ApiResult<(validate::Upstream, IpAddr, Option<mcp::McpInfo>)> {
+    let up = match kind {
+        Kind::Http => validate::parse_upstream(url, &st.cfg)?,
+        Kind::Mcp => validate::parse_mcp_upstream(url, &st.cfg)?,
+    };
+    let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+    match kind {
+        Kind::Http => {
+            probe_upstream(&up, pinned).await?;
+            Ok((up, pinned, None))
+        }
+        Kind::Mcp => match mcp::discover(&up, pinned).await? {
+            Some(info) => Ok((up, pinned, Some(info))),
+            None => Err(ApiError::Bad(
+                "That URL answered, but not as an MCP server. Use the URL MCP clients connect to (often ending in /mcp), or choose “HTTP API”.".into(),
+            )),
+        },
+    }
+}
+
+// ---------------------------------------------------------------- views
+
+#[derive(Serialize)]
+struct ApiView {
+    id: String,
+    name: String,
+    gateway_url: String,
+    upstream_url: String,
+    price_sats: i64,
+    lightning_address: String,
+    /// Upstream can require this header to block requests that skip the paywall.
+    origin_secret: String,
+    status: Status,
+    status_reason: Option<String>,
+    kind: Kind,
+    /// MCP only: tools with their own price (`null` = free).
+    tools: Vec<ToolPrice>,
+    /// MCP only: the server rejects requests whose MCP headers disagree with the body.
+    headers_enforced: bool,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_ip: Option<String>,
+}
+
+fn view(st: &AppState, a: &ApiRecord, include_ip: bool) -> ApiView {
+    ApiView {
+        id: a.slug.clone(),
+        name: a.name.clone(),
+        gateway_url: format!("{}{}", st.cfg.gateway_base_url, nginx::public_path(a)),
+        upstream_url: a.upstream_url.clone(),
+        price_sats: a.price_sats,
+        lightning_address: a.lightning_address.clone(),
+        origin_secret: a.origin_secret.clone(),
+        status: a.status.clone(),
+        status_reason: a.status_reason.clone(),
+        kind: a.kind,
+        tools: a.tools.clone(),
+        headers_enforced: a.headers_enforced,
+        created_at: a.created_at,
+        updated_at: a.updated_at,
+        created_ip: include_ip.then(|| a.created_ip.clone()),
+    }
+}
+
+// ---------------------------------------------------------------- handlers
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+async fn public_config(State(st): State<Shared>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "gateway_base_url": st.cfg.gateway_base_url,
+        "min_price_sats": st.cfg.min_price_sats,
+        "max_price_sats": st.cfg.max_price_sats,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateReq {
+    upstream_url: String,
+    price_sats: i64,
+    lightning_address: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    accept_terms: bool,
+    #[serde(default)]
+    kind: Kind,
+    /// MCP only: tools with their own price.
+    #[serde(default)]
+    tools: Vec<ToolPrice>,
+}
+
+#[derive(Serialize)]
+struct CreateResp {
+    #[serde(flatten)]
+    api: ApiView,
+    /// Shown once. Only its hash is stored.
+    manage_token: String,
+    manage_url: String,
+}
+
+async fn create(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CreateReq>,
+) -> ApiResult<(StatusCode, Json<CreateResp>)> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "signup", st.cfg.signups_per_ip_per_hour)?;
+    if !req.accept_terms {
+        return Err(ApiError::Bad("Please accept the beta terms.".into()));
+    }
+    if st.db.count()? >= st.cfg.max_apis {
+        return Err(ApiError::Unavailable(
+            "The hosted beta is full right now. Try again later.".into(),
+        ));
+    }
+
+    let name = validate::validate_name(&req.name)?;
+    let price = validate::validate_price(req.price_sats, &st.cfg)?;
+    let tools = match req.kind {
+        Kind::Http => vec![],
+        Kind::Mcp => validate_tools(&req.tools, &st.cfg)?,
+    };
+    let ln = check_ln_all(&st, &req.lightning_address, &all_prices(price, &tools)).await?;
+    let (up, pinned, info) = check_upstream_of(&st, req.kind, &req.upstream_url).await?;
+
+    let mut slug = new_slug();
+    while st.db.get(&slug)?.is_some() {
+        slug = new_slug();
+    }
+    let token = random_b64(32);
+    let now = db::now();
+    let api = ApiRecord {
+        slug: slug.clone(),
+        name: if !name.is_empty() {
+            name
+        } else {
+            info.as_ref()
+                .map(|i| i.server_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| up.host.clone())
+        },
+        upstream_url: up.url(),
+        pinned_ip: pinned.to_string(),
+        price_sats: price,
+        lightning_address: ln,
+        origin_secret: random_hex(24),
+        manage_token_hash: hash_token(&token),
+        status: Status::Active,
+        status_reason: None,
+        created_ip: ip.to_string(),
+        created_at: now,
+        updated_at: now,
+        kind: req.kind,
+        tools,
+        headers_enforced: info.as_ref().is_some_and(|i| i.headers_enforced),
+    };
+
+    st.db.insert(&api)?;
+    let rendered = nginx::render(&api, &st.cfg);
+    if let Err(e) = st.nginx.apply(vec![(slug.clone(), rendered)]).await {
+        let _ = st.db.delete(&slug);
+        tracing::error!(%slug, "create failed: {e}");
+        return Err(ApiError::Unavailable(
+            "The gateway couldn't load this API. Nothing was saved; please try again.".into(),
+        ));
+    }
+    tracing::info!(%slug, upstream = %api.upstream_url, price, %ip, "api created");
+
+    let manage_url = format!("{}#manage={}.{}", st.cfg.manage_base_url, slug, token);
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateResp {
+            api: view(&st, &api, false),
+            manage_token: token,
+            manage_url,
+        }),
+    ))
+}
+
+async fn get_api(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ApiView>> {
+    let api = authorize(&st, &slug, &headers)?;
+    Ok(Json(view(&st, &api, false)))
+}
+
+#[derive(Deserialize)]
+struct UpdateReq {
+    name: Option<String>,
+    upstream_url: Option<String>,
+    price_sats: Option<i64>,
+    lightning_address: Option<String>,
+    paused: Option<bool>,
+    /// MCP only: replaces the whole list of tool prices.
+    tools: Option<Vec<ToolPrice>>,
+    /// MCP only: read the server's tools and header check again.
+    #[serde(default)]
+    rediscover: bool,
+}
+
+async fn update_api(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateReq>,
+) -> ApiResult<Json<ApiView>> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "write", st.cfg.writes_per_ip_per_hour)?;
+    let old = authorize(&st, &slug, &headers)?;
+    if old.status == Status::Disabled {
+        return Err(ApiError::Forbidden(format!(
+            "This API was disabled: {}",
+            old.status_reason
+                .clone()
+                .unwrap_or_else(|| "contact the ngx-l402 team".into())
+        )));
+    }
+
+    let mut api = old.clone();
+    if let Some(n) = &req.name {
+        let n = validate::validate_name(n)?;
+        if !n.is_empty() {
+            api.name = n;
+        }
+    }
+    if let Some(p) = req.price_sats {
+        api.price_sats = validate::validate_price(p, &st.cfg)?;
+    }
+    if let Some(t) = &req.tools {
+        if api.kind != Kind::Mcp {
+            return Err(ApiError::Bad(
+                "Tool prices only apply to MCP servers.".into(),
+            ));
+        }
+        api.tools = validate_tools(t, &st.cfg)?;
+    }
+    let new_url = req.upstream_url.as_deref().unwrap_or(&old.upstream_url);
+    if new_url != old.upstream_url || (req.rediscover && api.kind == Kind::Mcp) {
+        let (up, pinned, info) = check_upstream_of(&st, api.kind, new_url).await?;
+        api.upstream_url = up.url();
+        api.pinned_ip = pinned.to_string();
+        if let Some(i) = info {
+            api.headers_enforced = i.headers_enforced;
+        }
+    }
+    let ln_input = req
+        .lightning_address
+        .as_deref()
+        .unwrap_or(&old.lightning_address);
+    if req.lightning_address.is_some()
+        || all_prices(api.price_sats, &api.tools) != all_prices(old.price_sats, &old.tools)
+    {
+        // A new price can fall outside the wallet's min/max, so re-check either way.
+        api.lightning_address =
+            check_ln_all(&st, ln_input, &all_prices(api.price_sats, &api.tools)).await?;
+    }
+    if let Some(p) = req.paused {
+        api.status = if p { Status::Paused } else { Status::Active };
+    }
+
+    let rendered = nginx::render(&api, &st.cfg);
+    if let Err(e) = st.nginx.apply(vec![(slug.clone(), rendered)]).await {
+        tracing::error!(%slug, "update failed: {e}");
+        return Err(ApiError::Unavailable(
+            "The gateway couldn't apply that change. Nothing was changed.".into(),
+        ));
+    }
+    st.db.update(&api)?;
+    api.updated_at = db::now();
+    tracing::info!(%slug, %ip, "api updated");
+    Ok(Json(view(&st, &api, false)))
+}
+
+async fn delete_api(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "write", st.cfg.writes_per_ip_per_hour)?;
+    authorize(&st, &slug, &headers)?;
+    if let Err(e) = st.nginx.apply(vec![(slug.clone(), None)]).await {
+        tracing::error!(%slug, "delete failed: {e}");
+        return Err(ApiError::Unavailable(
+            "The gateway couldn't remove this API. Please try again.".into(),
+        ));
+    }
+    st.db.delete(&slug)?;
+    tracing::info!(%slug, %ip, "api deleted");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn export_api(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let api = authorize(&st, &slug, &headers)?;
+    let body = nginx::render_selfhost(&api, &st.cfg);
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"nginx.conf\""),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+// ---- live form checks (same rules as create, nothing is saved)
+
+#[derive(Deserialize)]
+struct CheckUpstreamReq {
+    upstream_url: String,
+}
+
+#[derive(Serialize)]
+struct CheckUpstreamResp {
+    ok: bool,
+    /// `mcp` when the URL answered an MCP `initialize`, else `http`.
+    kind: Kind,
+    upstream_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp: Option<mcp::McpInfo>,
+}
+
+async fn check_upstream(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CheckUpstreamReq>,
+) -> ApiResult<Json<CheckUpstreamResp>> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
+    // Try MCP first: the exact URL, then fall back to a plain reachability check.
+    let mcp_up = validate::parse_mcp_upstream(&req.upstream_url, &st.cfg)?;
+    let pinned = validate::resolve_public(&mcp_up.host, mcp_up.port, &st.cfg).await?;
+    if let Some(info) = mcp::discover(&mcp_up, pinned).await? {
+        return Ok(Json(CheckUpstreamResp {
+            ok: true,
+            kind: Kind::Mcp,
+            upstream_url: mcp_up.url(),
+            mcp: Some(info),
+        }));
+    }
+    let up = validate::parse_upstream(&req.upstream_url, &st.cfg)?;
+    probe_upstream(&up, pinned).await?;
+    Ok(Json(CheckUpstreamResp {
+        ok: true,
+        kind: Kind::Http,
+        upstream_url: up.url(),
+        mcp: None,
+    }))
+}
+
+/// Does the upstream answer a request that skipped the gateway?
+async fn side_door(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
+    let api = authorize(&st, &slug, &headers)?;
+    let up = nginx::upstream_of(&api, &st.cfg).ok_or(ApiError::Internal)?;
+    let pinned: IpAddr = api.pinned_ip.parse().map_err(|_| ApiError::Internal)?;
+    let state = mcp::side_door(&up, pinned, api.kind == Kind::Mcp).await?;
+    Ok(Json(serde_json::json!({ "side_door": state })))
+}
+
+#[derive(Deserialize)]
+struct CheckLnReq {
+    lightning_address: String,
+    price_sats: Option<i64>,
+}
+
+async fn check_lightning(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CheckLnReq>,
+) -> ApiResult<Json<validate::LnInfo>> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
+    let info =
+        validate::lookup_lightning_address(&req.lightning_address, &st.cfg, &st.http).await?;
+    if let Some(p) = req.price_sats {
+        validate::check_price_fits(&info, p)?;
+    }
+    Ok(Json(info))
+}
+
+// ---- admin
+
+async fn admin_list(State(st): State<Shared>, headers: HeaderMap) -> ApiResult<Json<Vec<ApiView>>> {
+    admin(&st, &headers)?;
+    Ok(Json(
+        st.db.all()?.iter().map(|a| view(&st, a, true)).collect(),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct DisableReq {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn admin_disable(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<DisableReq>>,
+) -> ApiResult<Json<ApiView>> {
+    admin(&st, &headers)?;
+    let mut api = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
+    let reason = body.map(|b| b.0.reason).unwrap_or_default();
+    api.status = Status::Disabled;
+    api.status_reason = Some(if reason.trim().is_empty() {
+        "disabled by admin".into()
+    } else {
+        reason
+    });
+    st.nginx
+        .apply(vec![(slug.clone(), None)])
+        .await
+        .map_err(|e| ApiError::Unavailable(e.0))?;
+    st.db.update(&api)?;
+    tracing::warn!(%slug, "api disabled by admin");
+    Ok(Json(view(&st, &api, true)))
+}
+
+async fn admin_enable(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ApiView>> {
+    admin(&st, &headers)?;
+    let mut api = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
+    let up = nginx::upstream_of(&api, &st.cfg).ok_or(ApiError::Internal)?;
+    api.pinned_ip = validate::resolve_public(&up.host, up.port, &st.cfg)
+        .await?
+        .to_string();
+    api.status = Status::Active;
+    api.status_reason = None;
+    st.nginx
+        .apply(vec![(slug.clone(), nginx::render(&api, &st.cfg))])
+        .await
+        .map_err(|e| ApiError::Unavailable(e.0))?;
+    st.db.update(&api)?;
+    tracing::info!(%slug, "api re-enabled by admin");
+    Ok(Json(view(&st, &api, true)))
+}
+
+// ---------------------------------------------------------------- background
+
+/// Make the include directory match the database exactly.
+async fn sync_all(st: &AppState) -> anyhow::Result<()> {
+    let apis = st.db.all()?;
+    let mut changes: Vec<(String, Option<String>)> = apis
+        .iter()
+        .map(|a| (a.slug.clone(), nginx::render(a, &st.cfg)))
+        .collect();
+    for slug in st.nginx.existing_slugs().await {
+        if !apis.iter().any(|a| a.slug == slug) {
+            changes.push((slug, None));
+        }
+    }
+    st.nginx
+        .apply(changes)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.0))
+}
+
+/// Periodically re-resolve every active upstream. If a name now points at a
+/// private address, take that API offline; if its IPs moved, re-pin.
+async fn recheck_upstreams(st: &AppState) {
+    let Ok(apis) = st.db.all() else { return };
+    let mut changes = Vec::new();
+    let mut updated = Vec::new();
+    for mut api in apis.into_iter().filter(|a| a.status == Status::Active) {
+        let Some(up) = nginx::upstream_of(&api, &st.cfg) else {
+            continue;
+        };
+        match validate::resolve_all_public(&up.host, up.port, &st.cfg).await {
+            Ok(addrs) => {
+                let pinned: Option<IpAddr> = api.pinned_ip.parse().ok();
+                if pinned.is_some_and(|p| addrs.contains(&p)) {
+                    continue;
+                }
+                tracing::info!(slug = %api.slug, new = %addrs[0], "upstream IP changed, re-pinning");
+                api.pinned_ip = addrs[0].to_string();
+            }
+            Err(validate::ResolveError::NotPublic) => {
+                tracing::warn!(slug = %api.slug, "upstream now resolves to a non-public address, disabling");
+                api.status = Status::Disabled;
+                api.status_reason =
+                    Some("The API's domain now points to a private address.".into());
+            }
+            // Transient DNS trouble: keep serving the IP we already validated.
+            Err(validate::ResolveError::Failed(_)) => continue,
+        }
+        changes.push((api.slug.clone(), nginx::render(&api, &st.cfg)));
+        updated.push(api);
+    }
+    if changes.is_empty() {
+        return;
+    }
+    match st.nginx.apply(changes).await {
+        Ok(()) => {
+            for api in &updated {
+                if let Err(e) = st.db.update(api) {
+                    tracing::error!(slug = %api.slug, "saving recheck result failed: {e}");
+                }
+            }
+        }
+        Err(e) => tracing::error!("applying recheck changes failed: {e}"),
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "ngx_l402_hosted=info,tower_http=warn".into()),
+        )
+        .init();
+
+    let cfg = Config::from_env()?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .user_agent("ngx-l402-hosted/0.1")
+        .build()?;
+    let st = Arc::new(AppState {
+        db: Db::open(&cfg.database_path)?,
+        nginx: Applier::new(&cfg)?,
+        limiter: Limiter::new(),
+        http,
+        cfg,
+    });
+
+    if let Err(e) = sync_all(&st).await {
+        tracing::error!("initial nginx sync failed (will keep running): {e:#}");
+    }
+
+    let bg = st.clone();
+    tokio::spawn(async move {
+        let mut tick =
+            tokio::time::interval(Duration::from_secs(bg.cfg.recheck_interval_secs.max(60)));
+        tick.tick().await; // first tick is immediate; sync_all just ran
+        loop {
+            tick.tick().await;
+            recheck_upstreams(&bg).await;
+            bg.limiter.prune(Duration::from_secs(3600));
+        }
+    });
+
+    let origins: Vec<HeaderValue> = st
+        .cfg
+        .allowed_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(3600));
+
+    let app = Router::new()
+        .route("/healthz", get(health))
+        .route("/api/config", get(public_config))
+        .route("/api/apis", post(create))
+        .route("/api/check/upstream", post(check_upstream))
+        .route("/api/check/lightning-address", post(check_lightning))
+        .route(
+            "/api/apis/{slug}",
+            get(get_api).patch(update_api).delete(delete_api),
+        )
+        .route("/api/apis/{slug}/nginx.conf", get(export_api))
+        .route("/api/apis/{slug}/side-door", post(side_door))
+        .route("/api/admin/apis", get(admin_list))
+        .route("/api/admin/apis/{slug}/disable", post(admin_disable))
+        .route("/api/admin/apis/{slug}/enable", post(admin_enable))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(cors)
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind(&st.cfg.bind_addr).await?;
+    tracing::info!("listening on {}", st.cfg.bind_addr);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}

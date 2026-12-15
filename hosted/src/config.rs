@@ -1,0 +1,163 @@
+//! Runtime configuration, read once from environment variables.
+
+use std::env;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Address the API listens on. Put nginx in front of it for TLS.
+    pub bind_addr: String,
+    /// SQLite database file.
+    pub database_path: PathBuf,
+    /// Directory nginx includes inside the gateway `server {}` block.
+    /// One `<slug>.conf` file per monetised API lives here.
+    pub nginx_include_dir: PathBuf,
+    /// Command that validates nginx config. Run through `sh -c`.
+    pub nginx_test_cmd: String,
+    /// Command that reloads nginx. Run through `sh -c`.
+    pub nginx_reload_cmd: String,
+    /// Skip running the test/reload commands (local development only).
+    pub nginx_dry_run: bool,
+    /// Public base URL of the gateway, e.g. `https://gw.ngx-l402.org`.
+    pub gateway_base_url: String,
+    /// Page that manages an API, e.g. `https://ngx-l402.org/monetize/`.
+    pub manage_base_url: String,
+    /// Browser origins allowed to call this API (comma separated).
+    pub allowed_origins: Vec<String>,
+    /// Bearer token for `/api/admin/*`. Admin routes are off when unset.
+    pub admin_token: Option<String>,
+    pub min_price_sats: i64,
+    pub max_price_sats: i64,
+    /// Hard cap on how many APIs can exist at once.
+    pub max_apis: i64,
+    /// New APIs one client IP may create per hour.
+    pub signups_per_ip_per_hour: usize,
+    /// Write requests (edit, pause, delete) one client IP may make per hour.
+    pub writes_per_ip_per_hour: usize,
+    /// Live form checks (API URL, Lightning address) one client IP may make per hour.
+    pub checks_per_ip_per_hour: usize,
+    /// Read the client IP from `X-Real-IP` (set it in the nginx in front).
+    pub trust_proxy: bool,
+    /// `l402_invoice_rate_limit` written into every gateway location.
+    pub invoice_rate_limit: String,
+    /// `l402_macaroon_timeout` written into every gateway location (seconds).
+    pub macaroon_timeout: i64,
+    /// `client_max_body_size` for proxied requests.
+    pub max_body_size: String,
+    /// Hostnames that may never be used as an upstream (the gateway itself, etc.).
+    pub blocked_hosts: Vec<String>,
+    /// IPs that may never be used as an upstream (this VPS's public IPs).
+    pub blocked_ips: Vec<IpAddr>,
+    /// How often upstream DNS is re-checked, in seconds.
+    pub recheck_interval_secs: u64,
+}
+
+fn var(name: &str, default: &str) -> String {
+    env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn list(name: &str, default: &str) -> Vec<String> {
+    var(name, default)
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn num<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
+    match env::var(name) {
+        Ok(v) => v
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{name} must be a number, got {v:?}")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn flag(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => default,
+    }
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let gateway_base_url = var("GATEWAY_BASE_URL", "https://gw.ngx-l402.org")
+            .trim_end_matches('/')
+            .to_string();
+        let gateway_host = url::Url::parse(&gateway_base_url)
+            .map_err(|e| anyhow::anyhow!("GATEWAY_BASE_URL is not a URL: {e}"))?
+            .host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        let mut blocked_hosts = list("BLOCKED_UPSTREAM_HOSTS", "");
+        blocked_hosts.push(gateway_host);
+        let blocked_hosts = blocked_hosts
+            .into_iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+
+        let blocked_ips = list("BLOCKED_UPSTREAM_IPS", "")
+            .into_iter()
+            .map(|s| {
+                s.parse::<IpAddr>()
+                    .map_err(|_| anyhow::anyhow!("BLOCKED_UPSTREAM_IPS: {s:?} is not an IP"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let admin_token = env::var("ADMIN_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty());
+        if let Some(t) = &admin_token {
+            if t.len() < 24 {
+                anyhow::bail!("ADMIN_TOKEN must be at least 24 characters");
+            }
+        }
+
+        let cfg = Config {
+            bind_addr: var("BIND_ADDR", "127.0.0.1:8787"),
+            database_path: var("DATABASE_PATH", "./hosted.db").into(),
+            nginx_include_dir: var("NGINX_INCLUDE_DIR", "/etc/nginx/l402-hosted").into(),
+            nginx_test_cmd: var("NGINX_TEST_CMD", "nginx -t"),
+            nginx_reload_cmd: var("NGINX_RELOAD_CMD", "nginx -s reload"),
+            nginx_dry_run: flag("NGINX_DRY_RUN", false),
+            gateway_base_url,
+            manage_base_url: var("MANAGE_BASE_URL", "https://ngx-l402.org/monetize/"),
+            allowed_origins: list("ALLOWED_ORIGINS", "https://ngx-l402.org"),
+            admin_token,
+            min_price_sats: num("MIN_PRICE_SATS", 1)?,
+            max_price_sats: num("MAX_PRICE_SATS", 100_000)?,
+            max_apis: num("MAX_APIS", 500)?,
+            signups_per_ip_per_hour: num("SIGNUPS_PER_IP_PER_HOUR", 5)?,
+            writes_per_ip_per_hour: num("WRITES_PER_IP_PER_HOUR", 60)?,
+            checks_per_ip_per_hour: num("CHECKS_PER_IP_PER_HOUR", 120)?,
+            trust_proxy: flag("TRUST_PROXY", true),
+            invoice_rate_limit: var("INVOICE_RATE_LIMIT", "30r/m"),
+            macaroon_timeout: num("MACAROON_TIMEOUT", 3600)?,
+            max_body_size: var("MAX_BODY_SIZE", "10m"),
+            blocked_hosts,
+            blocked_ips,
+            recheck_interval_secs: num("RECHECK_INTERVAL_SECS", 900)?,
+        };
+
+        if cfg.min_price_sats < 1 || cfg.max_price_sats < cfg.min_price_sats {
+            anyhow::bail!("MIN_PRICE_SATS must be >= 1 and <= MAX_PRICE_SATS");
+        }
+        // These two go straight into nginx config, so keep them to a safe shape.
+        let rate_ok = cfg
+            .invoice_rate_limit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '/');
+        let size_ok = cfg.max_body_size.chars().all(|c| c.is_ascii_alphanumeric());
+        if !rate_ok || !size_ok {
+            anyhow::bail!("INVOICE_RATE_LIMIT / MAX_BODY_SIZE contain unexpected characters");
+        }
+        Ok(cfg)
+    }
+}

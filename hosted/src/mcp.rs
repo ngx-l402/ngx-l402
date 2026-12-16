@@ -17,6 +17,32 @@ pub const MAX_TOOLS: usize = 200;
 /// The protocol version we ask for. Servers on newer or older versions answer
 /// with one they support, which is all we need for discovery.
 const PROBE_VERSION: &str = "2025-06-18";
+/// The first version whose requests carry `Mcp-Method` and `Mcp-Name`.
+const HEADER_VERSION: &str = "2026-07-28";
+/// Sent with every request the gateway forwards.
+const SECRET_HEADER: &str = "X-L402-Gateway-Secret";
+
+fn initialize() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": PROBE_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
+        }
+    })
+}
+
+/// Text from the server, on one line: line breaks and tabs become spaces.
+fn one_line(text: &str, max: usize) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Tool {
@@ -32,8 +58,8 @@ pub struct McpInfo {
     pub server_version: String,
     pub protocol_version: String,
     pub tools: Vec<Tool>,
-    /// The server refused a request whose `Mcp-Method` header disagreed with
-    /// its body. If not, the gateway only serves clients it can price from the
+    /// The server refused requests whose `Mcp-Method` or `Mcp-Name` header
+    /// disagreed with the body. If not, the gateway only serves clients it can price from the
     /// body (see `nginx::render`).
     pub headers_enforced: bool,
 }
@@ -53,6 +79,8 @@ struct Session {
     url: String,
     session_id: Option<String>,
     version: Option<String>,
+    /// The gateway secret, for a server that already requires it.
+    secret: Option<String>,
 }
 
 fn client(up: &Upstream, ip: IpAddr) -> Result<reqwest::Client, Invalid> {
@@ -114,6 +142,12 @@ fn find_message(body: &[u8], id: &Value) -> Option<Value> {
 
 impl Session {
     fn post(&self, body: &Value) -> reqwest::RequestBuilder {
+        self.post_as(body, self.version.as_deref())
+    }
+
+    /// `post` with another `MCP-Protocol-Version` than the negotiated one.
+    /// `RequestBuilder::header` appends, so adding it afterwards would send two.
+    fn post_as(&self, body: &Value, version: Option<&str>) -> reqwest::RequestBuilder {
         let mut r = self
             .client
             .post(&self.url)
@@ -123,10 +157,64 @@ impl Session {
         if let Some(s) = &self.session_id {
             r = r.header("Mcp-Session-Id", s);
         }
-        if let Some(v) = &self.version {
+        if let Some(v) = version {
             r = r.header("MCP-Protocol-Version", v);
         }
+        if let Some(v) = &self.secret {
+            r = r.header(SECRET_HEADER, v);
+        }
         r
+    }
+
+    /// Whether the server refuses 2026-07-28 requests whose `Mcp-Method` or
+    /// `Mcp-Name` disagrees with the body. Each is asked twice, with a matching
+    /// header and with a wrong one, and only a different answer counts: a server
+    /// that refuses both just doesn't speak this version, which proves nothing.
+    async fn enforces_headers(&self) -> bool {
+        let list = ("tools/list", json!({}));
+        let listed = self.ask_with_headers(&list, "tools/list", None).await;
+        let wrong = self.ask_with_headers(&list, "ping", None).await;
+        if listed != Some(Ok(())) || !matches!(wrong, Some(Err(_))) {
+            return false;
+        }
+        // A tool that doesn't exist, so nothing runs whatever the server checks.
+        let tool = "ngx-l402-header-check";
+        let call = ("tools/call", json!({ "name": tool, "arguments": {} }));
+        let unknown = self.ask_with_headers(&call, "tools/call", Some(tool)).await;
+        let wrong = self
+            .ask_with_headers(&call, "tools/call", Some("other"))
+            .await;
+        matches!(wrong, Some(Err(_))) && unknown.is_some() && unknown != wrong
+    }
+
+    /// Send a 2026-07-28 request with these MCP headers. `Err` carries the
+    /// JSON-RPC error code, if there was one. `None`: no answer.
+    async fn ask_with_headers(
+        &self,
+        (method, params): &(&str, Value),
+        header_method: &str,
+        header_name: Option<&str>,
+    ) -> Option<Result<(), Option<i64>>> {
+        let mut params = params.clone();
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": HEADER_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
+        });
+        let body = json!({ "jsonrpc": "2.0", "id": 99, "method": method, "params": params });
+        let mut req = self
+            .post_as(&body, Some(HEADER_VERSION))
+            .header("Mcp-Method", header_method);
+        if let Some(n) = header_name {
+            req = req.header("Mcp-Name", n);
+        }
+        let resp = req.send().await.ok()?;
+        let ok = resp.status().is_success();
+        let msg = find_message(&read_capped(resp).await?, &json!(99)).unwrap_or(Value::Null);
+        if ok && msg.get("result").is_some() {
+            return Some(Ok(()));
+        }
+        Some(Err(msg["error"]["code"].as_i64()))
     }
 
     /// One request/response. `Ok(None)` means the server answered, but not
@@ -147,24 +235,21 @@ impl Session {
 
 /// Check whether the URL is an MCP server and read its tools.
 /// `Ok(None)`: it answered, but not as an MCP server.
-pub async fn discover(up: &Upstream, ip: IpAddr) -> Result<Option<McpInfo>, Invalid> {
+pub async fn discover(
+    up: &Upstream,
+    ip: IpAddr,
+    secret: Option<&str>,
+) -> Result<Option<McpInfo>, Invalid> {
     let mut s = Session {
         client: client(up, ip)?,
         url: up.url(),
         session_id: None,
         version: None,
+        secret: secret.map(str::to_string),
     };
 
     // 1. initialize
-    let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": PROBE_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
-        }
-    });
-    let resp = match s.post(&body).send().await {
+    let resp = match s.post(&initialize()).send().await {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
             return Err(Invalid(format!(
@@ -206,13 +291,12 @@ pub async fn discover(up: &Upstream, ip: IpAddr) -> Result<Option<McpInfo>, Inva
         .collect::<String>();
     let info = result.get("serverInfo");
     let text = |k: &str| {
-        info.and_then(|i| i.get(k))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(60)
-            .collect::<String>()
+        one_line(
+            info.and_then(|i| i.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            60,
+        )
     };
     let (server_name, server_version) = (text("name"), text("version"));
     s.version = Some(protocol_version.clone());
@@ -247,14 +331,10 @@ pub async fn discover(up: &Upstream, ip: IpAddr) -> Result<Option<McpInfo>, Inva
             if tools.len() >= MAX_TOOLS {
                 break;
             }
-            let description = t
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(160)
-                .collect();
+            let description = one_line(
+                t.get("description").and_then(Value::as_str).unwrap_or(""),
+                160,
+            );
             tools.push(Tool {
                 name: name.chars().take(128).collect(),
                 description,
@@ -270,26 +350,8 @@ pub async fn discover(up: &Upstream, ip: IpAddr) -> Result<Option<McpInfo>, Inva
         }
     }
 
-    // 4. Does it reject a header that disagrees with the body? Headers say
-    // `ping`, the body says `tools/list`; both are harmless. Only a reply
-    // carrying the tool list means the server ignored the headers.
-    let mut probe =
-        s.post(&json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {} }));
-    probe = probe
-        .header("MCP-Protocol-Version", "2026-07-28")
-        .header("Mcp-Method", "ping");
-    let headers_enforced = match probe.send().await {
-        Ok(resp) => {
-            let ok = resp.status().is_success();
-            let listed = match read_capped(resp).await {
-                Some(b) => find_message(&b, &json!(99)).is_some_and(|m| m.get("result").is_some()),
-                None => false,
-            };
-            !(ok && listed)
-        }
-        // No answer at all: assume the worst.
-        Err(_) => false,
-    };
+    // 4. Does it reject headers that disagree with the body?
+    let headers_enforced = s.enforces_headers().await;
 
     // 5. End the session, best effort.
     if let Some(id) = &s.session_id {
@@ -297,6 +359,7 @@ pub async fn discover(up: &Upstream, ip: IpAddr) -> Result<Option<McpInfo>, Inva
             .client
             .delete(&s.url)
             .header("Mcp-Session-Id", id)
+            .header(SECRET_HEADER, s.secret.as_deref().unwrap_or(""))
             .send()
             .await;
     }
@@ -310,46 +373,103 @@ pub async fn discover(up: &Upstream, ip: IpAddr) -> Result<Option<McpInfo>, Inva
     }))
 }
 
-/// Whether the upstream answers a request that skipped the gateway.
+/// What an upstream does with the gateway secret.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SideDoor {
-    /// It answered 2xx without the gateway secret.
+#[serde(rename_all = "snake_case")]
+pub enum SecretCheck {
+    /// It refuses requests without the secret and accepts the right one. Only
+    /// someone who runs the server can arrange that, so it also proves the
+    /// owner's right to charge for it.
+    Enforced,
+    /// It answered without the secret: anyone with its URL skips the paywall.
     Open,
-    /// It refused (401/403) or wouldn't connect.
-    Closed,
-    /// Anything else: we can't tell.
-    Unknown,
+    /// It refuses requests without the header but accepts a wrong value.
+    AnyValue,
+    /// It refuses the right secret too.
+    RefusesGateway,
+    /// We couldn't connect, so nothing is proven.
+    Unreachable,
+    /// It answered with something that is neither acceptance nor 401/403.
+    Unclear,
 }
 
-/// Call the upstream the way someone who found its URL would: no secret.
-pub async fn side_door(up: &Upstream, ip: IpAddr, is_mcp: bool) -> Result<SideDoor, Invalid> {
+/// One answer from the upstream, reduced to what the secret check needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Refused,
+    Unreachable,
+    Other,
+}
+
+fn classify_answer(status: u16, is_mcp: bool) -> Answer {
+    match status {
+        401 | 403 => Answer::Refused,
+        200..=299 => Answer::Accepted,
+        // An API base URL often has nothing at its root. Getting as far as a
+        // redirect or a 404 still means the request was let in. An MCP server
+        // has to answer `initialize`.
+        300..=399 | 400 | 404 | 405 if !is_mcp => Answer::Accepted,
+        _ => Answer::Other,
+    }
+}
+
+/// Combine the answers to: no secret, a wrong secret, the right secret.
+fn judge(none: Answer, wrong: Answer, right: Answer) -> SecretCheck {
+    let all = [none, wrong, right];
+    if all.contains(&Answer::Unreachable) {
+        return SecretCheck::Unreachable;
+    }
+    match all {
+        [Answer::Accepted, ..] => SecretCheck::Open,
+        [Answer::Refused, Answer::Accepted, _] => SecretCheck::AnyValue,
+        [Answer::Refused, Answer::Refused, Answer::Accepted] => SecretCheck::Enforced,
+        [Answer::Refused, Answer::Refused, Answer::Refused] => SecretCheck::RefusesGateway,
+        _ => SecretCheck::Unclear,
+    }
+}
+
+/// Call the upstream without the gateway secret, with a wrong one and with the
+/// right one, and see whether it can tell them apart.
+pub async fn check_secret(
+    up: &Upstream,
+    ip: IpAddr,
+    is_mcp: bool,
+    secret: &str,
+    wrong: &str,
+) -> Result<SecretCheck, Invalid> {
     let c = client(up, ip)?;
-    let req = if is_mcp {
-        c.post(up.url())
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .body(
-                json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {
-                        "protocolVersion": PROBE_VERSION,
-                        "capabilities": {},
-                        "clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
+    let mut answers = [Answer::Other; 3];
+    for (answer, value) in answers.iter_mut().zip([None, Some(wrong), Some(secret)]) {
+        let mut req = if is_mcp {
+            c.post(up.url())
+                .header("Accept", "application/json, text/event-stream")
+                .json(&initialize())
+        } else {
+            c.get(up.url())
+        };
+        if let Some(v) = value {
+            req = req.header(SECRET_HEADER, v);
+        }
+        *answer = match req.send().await {
+            Ok(r) => {
+                let a = classify_answer(r.status().as_u16(), is_mcp);
+                if let (true, Some(id)) = (is_mcp, r.headers().get("mcp-session-id")) {
+                    let mut end = c.delete(up.url()).header("Mcp-Session-Id", id);
+                    if let Some(v) = value {
+                        end = end.header(SECRET_HEADER, v);
                     }
-                })
-                .to_string(),
-            )
-    } else {
-        c.get(up.url())
-    };
-    Ok(match req.send().await {
-        Ok(r) if r.status().is_success() => SideDoor::Open,
-        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => SideDoor::Closed,
-        Ok(_) => SideDoor::Unknown,
-        Err(e) if e.is_connect() => SideDoor::Closed,
-        Err(_) => SideDoor::Unknown,
-    })
+                    let _ = end.send().await;
+                }
+                a
+            }
+            Err(_) => Answer::Unreachable,
+        };
+        if *answer == Answer::Unreachable {
+            break;
+        }
+    }
+    Ok(judge(answers[0], answers[1], answers[2]))
 }
 
 #[cfg(test)]
@@ -380,5 +500,44 @@ mod tests {
         assert!(!tool_name_ok("a;b"));
         assert!(!tool_name_ok("a\"b"));
         assert!(!tool_name_ok(&"x".repeat(129)));
+    }
+
+    #[test]
+    fn descriptions_keep_a_space_at_line_breaks() {
+        assert_eq!(
+            one_line("Get an answer\ngrounded  in\r\n\tthe repo.\n", 160),
+            "Get an answer grounded in the repo."
+        );
+        assert_eq!(one_line("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn only_telling_secrets_apart_counts_as_enforced() {
+        use Answer::*;
+        assert_eq!(judge(Refused, Refused, Accepted), SecretCheck::Enforced);
+        assert_eq!(judge(Accepted, Accepted, Accepted), SecretCheck::Open);
+        assert_eq!(judge(Refused, Accepted, Accepted), SecretCheck::AnyValue);
+        assert_eq!(
+            judge(Refused, Refused, Refused),
+            SecretCheck::RefusesGateway
+        );
+        // A server we can't reach proves nothing about who runs it.
+        assert_eq!(judge(Unreachable, Other, Other), SecretCheck::Unreachable);
+        assert_eq!(
+            judge(Refused, Refused, Unreachable),
+            SecretCheck::Unreachable
+        );
+        assert_eq!(judge(Other, Refused, Accepted), SecretCheck::Unclear);
+        assert_eq!(judge(Refused, Refused, Other), SecretCheck::Unclear);
+    }
+
+    #[test]
+    fn answers() {
+        assert_eq!(classify_answer(403, true), Answer::Refused);
+        assert_eq!(classify_answer(200, true), Answer::Accepted);
+        assert_eq!(classify_answer(404, true), Answer::Other);
+        assert_eq!(classify_answer(404, false), Answer::Accepted);
+        assert_eq!(classify_answer(429, false), Answer::Other);
+        assert_eq!(classify_answer(502, false), Answer::Other);
     }
 }

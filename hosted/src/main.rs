@@ -20,6 +20,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use config::Config;
 use db::{ApiRecord, Db, Kind, Status, ToolPrice};
+use mcp::SecretCheck;
 use nginx::Applier;
 use rand::{Rng, RngCore};
 use ratelimit::Limiter;
@@ -256,11 +257,13 @@ async fn check_ln_all(st: &AppState, addr: &str, prices: &[i64]) -> ApiResult<St
 }
 
 /// Parse, resolve and check an upstream of the given kind. For MCP, also
-/// read its tools and whether it checks MCP headers.
+/// read its tools and whether it checks MCP headers. `secret` is for a server
+/// that may already require it.
 async fn check_upstream_of(
     st: &AppState,
     kind: Kind,
     url: &str,
+    secret: Option<&str>,
 ) -> ApiResult<(validate::Upstream, IpAddr, Option<mcp::McpInfo>)> {
     let up = match kind {
         Kind::Http => validate::parse_upstream(url, &st.cfg)?,
@@ -272,7 +275,7 @@ async fn check_upstream_of(
             probe_upstream(&up, pinned).await?;
             Ok((up, pinned, None))
         }
-        Kind::Mcp => match mcp::discover(&up, pinned).await? {
+        Kind::Mcp => match mcp::discover(&up, pinned, secret).await? {
             Some(info) => Ok((up, pinned, Some(info))),
             None => Err(ApiError::Bad(
                 "That URL answered, but not as an MCP server. Use the URL MCP clients connect to (often ending in /mcp), or choose “HTTP API”.".into(),
@@ -300,6 +303,8 @@ struct ApiView {
     tools: Vec<ToolPrice>,
     /// MCP only: the server rejects requests whose MCP headers disagree with the body.
     headers_enforced: bool,
+    /// The owner has shown they run the upstream. Until then the paid URL answers 503.
+    verified: bool,
     created_at: i64,
     updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,6 +325,7 @@ fn view(st: &AppState, a: &ApiRecord, include_ip: bool) -> ApiView {
         kind: a.kind,
         tools: a.tools.clone(),
         headers_enforced: a.headers_enforced,
+        verified: a.verified,
         created_at: a.created_at,
         updated_at: a.updated_at,
         created_ip: include_ip.then(|| a.created_ip.clone()),
@@ -389,7 +395,7 @@ async fn create(
         Kind::Mcp => validate_tools(&req.tools, &st.cfg)?,
     };
     let ln = check_ln_all(&st, &req.lightning_address, &all_prices(price, &tools)).await?;
-    let (up, pinned, info) = check_upstream_of(&st, req.kind, &req.upstream_url).await?;
+    let (up, pinned, info) = check_upstream_of(&st, req.kind, &req.upstream_url, None).await?;
 
     let mut slug = new_slug();
     while st.db.get(&slug)?.is_some() {
@@ -421,6 +427,8 @@ async fn create(
         kind: req.kind,
         tools,
         headers_enforced: info.as_ref().is_some_and(|i| i.headers_enforced),
+        // The secret was only just made, so no server can know it yet.
+        verified: false,
     };
 
     st.db.insert(&api)?;
@@ -507,7 +515,13 @@ async fn update_api(
     }
     let new_url = req.upstream_url.as_deref().unwrap_or(&old.upstream_url);
     if new_url != old.upstream_url || (req.rediscover && api.kind == Kind::Mcp) {
-        let (up, pinned, info) = check_upstream_of(&st, api.kind, new_url).await?;
+        let (up, pinned, info) =
+            check_upstream_of(&st, api.kind, new_url, Some(&old.origin_secret)).await?;
+        if up.url() != old.upstream_url {
+            // Another server: it has to show the secret check too. If it
+            // already has one, the endpoint stays live.
+            api.verified = secret_check(&up, pinned, &old).await? == SecretCheck::Enforced;
+        }
         api.upstream_url = up.url();
         api.pinned_ip = pinned.to_string();
         if let Some(i) = info {
@@ -613,7 +627,7 @@ async fn check_upstream(
     // Try MCP first: the exact URL, then fall back to a plain reachability check.
     let mcp_up = validate::parse_mcp_upstream(&req.upstream_url, &st.cfg)?;
     let pinned = validate::resolve_public(&mcp_up.host, mcp_up.port, &st.cfg).await?;
-    if let Some(info) = mcp::discover(&mcp_up, pinned).await? {
+    if let Some(info) = mcp::discover(&mcp_up, pinned, None).await? {
         return Ok(Json(CheckUpstreamResp {
             ok: true,
             kind: Kind::Mcp,
@@ -631,20 +645,78 @@ async fn check_upstream(
     }))
 }
 
-/// Does the upstream answer a request that skipped the gateway?
-async fn side_door(
+/// Can this upstream tell the API's gateway secret from none, or a wrong one?
+async fn secret_check(
+    up: &validate::Upstream,
+    ip: IpAddr,
+    api: &ApiRecord,
+) -> ApiResult<SecretCheck> {
+    let is_mcp = api.kind == Kind::Mcp;
+    Ok(mcp::check_secret(up, ip, is_mcp, &api.origin_secret, &random_hex(24)).await?)
+}
+
+#[derive(Serialize)]
+struct VerifyResp {
+    result: SecretCheck,
+    api: ApiView,
+}
+
+/// Check that the upstream enforces the gateway secret, and put the API live
+/// the first time it does. That proves the owner runs the server and closes
+/// the side door in one step. A later failed check doesn't take it offline.
+async fn verify(
     State(st): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     headers: HeaderMap,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<VerifyResp>> {
+    let ip = client_ip(&st, &headers, peer);
+    rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
+    let checked = authorize(&st, &slug, &headers)?;
+    let up = nginx::upstream_of(&checked, &st.cfg).ok_or(ApiError::Internal)?;
+    let pinned: IpAddr = checked.pinned_ip.parse().map_err(|_| ApiError::Internal)?;
+    let result = secret_check(&up, pinned, &checked).await?;
+
+    // The check takes seconds. Apply its result to the API as it is now, and
+    // only if it still points at the server we checked.
+    let mut api = authorize(&st, &slug, &headers)?;
+    if result == SecretCheck::Enforced && !api.verified && api.upstream_url == checked.upstream_url
+    {
+        api.verified = true;
+        let rendered = nginx::render(&api, &st.cfg);
+        if let Err(e) = st.nginx.apply(vec![(slug.clone(), rendered)]).await {
+            tracing::error!(%slug, "go-live failed: {e}");
+            return Err(ApiError::Unavailable(
+                "Your server passed, but the gateway couldn't load this API. Please try again."
+                    .into(),
+            ));
+        }
+        st.db.update(&api)?;
+        tracing::info!(%slug, %ip, "upstream verified");
+    }
+    Ok(Json(VerifyResp {
+        result,
+        api: view(&st, &api, false),
+    }))
+}
+
+/// The tools an owner's MCP server lists right now. Unlike
+/// `/api/check/upstream`, this works once the server requires the secret.
+async fn read_tools(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<mcp::McpInfo>> {
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
     let api = authorize(&st, &slug, &headers)?;
     let up = nginx::upstream_of(&api, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned: IpAddr = api.pinned_ip.parse().map_err(|_| ApiError::Internal)?;
-    let state = mcp::side_door(&up, pinned, api.kind == Kind::Mcp).await?;
-    Ok(Json(serde_json::json!({ "side_door": state })))
+    mcp::discover(&up, pinned, Some(&api.origin_secret))
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::Bad("Your server didn't answer as an MCP server.".into()))
 }
 
 #[derive(Deserialize)]
@@ -860,7 +932,8 @@ async fn main() -> anyhow::Result<()> {
             get(get_api).patch(update_api).delete(delete_api),
         )
         .route("/api/apis/{slug}/nginx.conf", get(export_api))
-        .route("/api/apis/{slug}/side-door", post(side_door))
+        .route("/api/apis/{slug}/verify", post(verify))
+        .route("/api/apis/{slug}/tools", post(read_tools))
         .route("/api/admin/apis", get(admin_list))
         .route("/api/admin/apis/{slug}/disable", post(admin_disable))
         .route("/api/admin/apis/{slug}/enable", post(admin_enable))

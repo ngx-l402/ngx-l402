@@ -42,6 +42,13 @@ pub fn render(api: &ApiRecord, cfg: &Config) -> Option<String> {
              return 503 '{{\"error\":\"This API is paused by its owner.\"}}';\n}}\n",
             banner = header_banner(slug)
         )),
+        // Nothing is forwarded or charged for until the owner has shown that
+        // they run the upstream.
+        Status::Active if !api.verified => Some(format!(
+            "{banner}location ^~ /{slug}/ {{\n    default_type application/json;\n    \
+             return 503 '{{\"error\":\"This API is not live yet: its owner has not finished setting it up.\"}}';\n}}\n",
+            banner = header_banner(slug)
+        )),
         Status::Active => {
             // Re-parse instead of trusting the stored string: everything that
             // reaches the config file goes through the same allow-list.
@@ -71,18 +78,25 @@ fn tool_lines(api: &ApiRecord, indent: &str) -> String {
     out
 }
 
-/// For an upstream that ignores MCP headers, refuse clients that would be
-/// priced from them (2026-07-28 and later): they could name a cheap tool in
-/// `Mcp-Name` and run another. An honest client never sends a newer version
-/// to a server that answered `initialize` with an older one.
-fn old_clients_only(api: &ApiRecord, indent: &str) -> String {
-    if api.headers_enforced {
-        return String::new();
-    }
+/// Every MCP revision before 2026-07-28.
+const BODY_PRICED_VERSIONS: &str = "2024-11-05|2025-03-26|2025-06-18|2025-11-25";
+
+/// Refuse MCP versions we can't price safely. The module prices 2026-07-28 and
+/// later from `Mcp-Method`/`Mcp-Name`, so on an upstream that ignores them a
+/// client could name a free tool and run another. An upstream that checks them
+/// was only seen to do so for 2026-07-28. This lists what is allowed, so there
+/// is no later date to slip past. No header at all is fine: that is the first
+/// `initialize`, priced from the body. An honest client never sends a newer
+/// version than the one its server negotiated.
+fn version_guard(api: &ApiRecord, indent: &str) -> String {
+    let newest = if api.headers_enforced {
+        "|2026-07-28"
+    } else {
+        ""
+    };
     format!(
-        "{i}# The upstream ignores Mcp-Method/Mcp-Name, so header-priced requests\n\
-         {i}# could name a cheap tool and run another. Refuse them.\n\
-         {i}if ($http_mcp_protocol_version ~ \"^(2026-07-(2[89]|3[01])|2026-(0[89]|1[0-2])|202[7-9]|20[3-9][0-9])\") {{\n\
+        "{i}# Only MCP versions this upstream can be priced safely on.\n\
+         {i}if ($http_mcp_protocol_version !~ \"^({BODY_PRICED_VERSIONS}{newest})?$\") {{\n\
          {i}    return 400 '{{\"jsonrpc\":\"2.0\",\"error\":{{\"code\":-32022,\"message\":\"Unsupported protocol version\"}}}}';\n\
          {i}}}\n",
         i = indent
@@ -123,8 +137,13 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
     let target = format!("{}://{}:{}{}", up.scheme, ip_host, up.port, up.path);
     let tls = if up.scheme == "https" && !up.is_ip_literal() {
         format!(
-            "    proxy_ssl_server_name on;\n    proxy_ssl_name {};\n",
-            up.host
+            "    # Make sure it's really the upstream before sending it the secret.\n    \
+             proxy_ssl_server_name on;\n    \
+             proxy_ssl_name {};\n    \
+             proxy_ssl_verify on;\n    \
+             proxy_ssl_verify_depth 4;\n    \
+             proxy_ssl_trusted_certificate {};\n",
+            up.host, cfg.upstream_ca_file
         )
     } else {
         String::new()
@@ -140,11 +159,7 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
             "WWW-Authenticate, X-Cashu",
         ),
         Kind::Mcp => {
-            // An upstream that ignores MCP headers can't be priced from them:
-            // only serve clients we price from the body (before 2026-07-28).
-            // An honest client never sends a newer version to a server that
-            // answered `initialize` with an older one.
-            let guard = old_clients_only(api, "    ");
+            let guard = version_guard(api, "    ");
             (
                 format!("location = /{slug}/mcp"),
                 format!(
@@ -235,7 +250,7 @@ pub fn render_selfhost(api: &ApiRecord, cfg: &Config) -> String {
                  proxy_buffering            off;\n            \
                  proxy_read_timeout         300s;\n{}{}",
                 tool_lines(api, "            "),
-                old_clients_only(api, "            ")
+                version_guard(api, "            ")
             ),
         ),
     };
@@ -269,7 +284,12 @@ http {{
             proxy_http_version 1.1;
             proxy_set_header Authorization "";
             proxy_set_header X-Cashu       "";
+            # Your server refuses requests without this.
+            proxy_set_header X-L402-Gateway-Secret "{secret}";
             proxy_ssl_server_name on;
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 4;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
             proxy_pass {upstream};
         }}
     }}
@@ -284,6 +304,7 @@ http {{
         timeout = cfg.macaroon_timeout,
         rate = cfg.invoice_rate_limit,
         upstream = up,
+        secret = api.origin_secret,
     )
 }
 
@@ -454,6 +475,7 @@ mod tests {
             kind: Kind::Http,
             tools: vec![],
             headers_enforced: false,
+            verified: true,
         }
     }
 
@@ -485,13 +507,29 @@ mod tests {
         assert!(out.contains("l402_mcp_tool  ping free;"));
         assert!(out.contains("proxy_pass https://93.184.216.34:443/mcp;"));
         assert!(out.contains("proxy_buffering            off;"));
-        assert!(!out.contains("http_mcp_protocol_version"));
+        // Seen to check its headers for 2026-07-28, and for nothing later.
+        assert!(out.contains("|2025-11-25|2026-07-28)?$"));
     }
 
     #[test]
     fn mcp_without_header_checks_refuses_new_clients() {
         let out = render(&mcp_api(false), &cfg()).unwrap();
-        assert!(out.contains("if ($http_mcp_protocol_version ~"));
+        assert!(out.contains(
+            "if ($http_mcp_protocol_version !~ \"^(2024-11-05|2025-03-26|2025-06-18|2025-11-25)?$\")"
+        ));
+        // Self-hosting the same server needs the same guard.
+        assert!(render_selfhost(&mcp_api(false), &cfg()).contains("$http_mcp_protocol_version !~"));
+    }
+
+    #[test]
+    fn unverified_api_is_not_forwarded() {
+        for mut a in [api(Status::Active), mcp_api(true)] {
+            a.verified = false;
+            let out = render(&a, &cfg()).unwrap();
+            assert!(out.contains("return 503"));
+            assert!(!out.contains("proxy_pass"));
+            assert!(!out.contains("l402 "));
+        }
     }
 
     #[test]
@@ -519,6 +557,8 @@ mod tests {
         assert!(out.contains("proxy_pass https://93.184.216.34:443/v1/;"));
         assert!(out.contains("proxy_set_header Host                  \"api.example.com\";"));
         assert!(out.contains("proxy_ssl_name api.example.com;"));
+        assert!(out.contains("proxy_ssl_verify on;"));
+        assert!(out.contains("proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;"));
         assert!(out.contains("X-L402-Gateway-Secret \"f00d\""));
     }
 
@@ -542,5 +582,7 @@ mod tests {
         let out = render_selfhost(&api(Status::Active), &cfg());
         assert!(out.contains("proxy_pass https://api.example.com/v1/;"));
         assert!(out.contains("LNURL_ADDRESS=alice@getalby.com"));
+        assert!(out.contains("X-L402-Gateway-Secret \"f00d\""));
+        assert!(out.contains("proxy_ssl_verify on;"));
     }
 }

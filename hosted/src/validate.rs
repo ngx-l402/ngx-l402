@@ -141,6 +141,10 @@ fn parse(input: &str, cfg: &Config, base_url: bool) -> Result<Upstream, Invalid>
         if !is_public_ip(&ip) || cfg.blocked_ips.contains(&ip) {
             return invalid("The API must be reachable on a public IP address.");
         }
+        // nginx can't check a certificate against an IP address.
+        if scheme == "https" {
+            return invalid("Use a hostname, not an IP address, in an https:// URL.");
+        }
     }
     let port = url.port_or_known_default().unwrap_or(443);
     let mut path = url.path().to_string();

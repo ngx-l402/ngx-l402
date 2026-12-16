@@ -89,6 +89,10 @@ pub struct ApiRecord {
     pub tools: Vec<ToolPrice>,
     /// The MCP server rejected a header/body mismatch when we last checked.
     pub headers_enforced: bool,
+    /// The upstream accepted this API's gateway secret and refused requests
+    /// without it, which only someone who runs it can arrange. Until then the
+    /// gateway doesn't forward or charge for anything.
+    pub verified: bool,
 }
 
 pub struct Db {
@@ -97,7 +101,7 @@ pub struct Db {
 
 const COLUMNS: &str = "slug, name, upstream_url, pinned_ip, price_sats, lightning_address, \
      origin_secret, manage_token_hash, status, status_reason, created_ip, created_at, updated_at, \
-     kind, tools_json, headers_enforced";
+     kind, tools_json, headers_enforced, verified";
 
 fn from_row(r: &Row) -> rusqlite::Result<ApiRecord> {
     Ok(ApiRecord {
@@ -117,6 +121,7 @@ fn from_row(r: &Row) -> rusqlite::Result<ApiRecord> {
         kind: Kind::parse(&r.get::<_, String>(13)?),
         tools: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
         headers_enforced: r.get::<_, i64>(15)? != 0,
+        verified: r.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -162,6 +167,7 @@ impl Db {
             ("kind", "TEXT NOT NULL DEFAULT 'http'"),
             ("tools_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("headers_enforced", "INTEGER NOT NULL DEFAULT 0"),
+            ("verified", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !have.iter().any(|h| h == col) {
                 conn.execute_batch(&format!("ALTER TABLE apis ADD COLUMN {col} {def};"))?;
@@ -181,7 +187,7 @@ impl Db {
     pub fn insert(&self, a: &ApiRecord) -> anyhow::Result<()> {
         self.lock().execute(
             &format!(
-                "INSERT INTO apis ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
+                "INSERT INTO apis ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
             ),
             params![
                 a.slug,
@@ -199,7 +205,8 @@ impl Db {
                 a.updated_at,
                 a.kind.as_str(),
                 tools_json(&a.tools),
-                a.headers_enforced as i64
+                a.headers_enforced as i64,
+                a.verified as i64
             ],
         )?;
         Ok(())
@@ -209,7 +216,7 @@ impl Db {
         self.lock().execute(
             "UPDATE apis SET name=?2, upstream_url=?3, pinned_ip=?4, price_sats=?5,
                  lightning_address=?6, status=?7, status_reason=?8, updated_at=?9,
-                 kind=?10, tools_json=?11, headers_enforced=?12
+                 kind=?10, tools_json=?11, headers_enforced=?12, verified=?13
              WHERE slug=?1",
             params![
                 a.slug,
@@ -223,7 +230,8 @@ impl Db {
                 now(),
                 a.kind.as_str(),
                 tools_json(&a.tools),
-                a.headers_enforced as i64
+                a.headers_enforced as i64,
+                a.verified as i64
             ],
         )?;
         Ok(())

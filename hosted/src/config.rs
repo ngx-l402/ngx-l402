@@ -45,6 +45,9 @@ pub struct Config {
     pub macaroon_timeout: i64,
     /// `client_max_body_size` for proxied requests.
     pub max_body_size: String,
+    /// CA certificates nginx checks `https://` upstreams against. The path is
+    /// read by nginx, so for nginx in Docker it is a path in the container.
+    pub upstream_ca_file: String,
     /// Hostnames that may never be used as an upstream (the gateway itself, etc.).
     pub blocked_hosts: Vec<String>,
     /// IPs that may never be used as an upstream (this VPS's public IPs).
@@ -141,6 +144,7 @@ impl Config {
             invoice_rate_limit: var("INVOICE_RATE_LIMIT", "30r/m"),
             macaroon_timeout: num("MACAROON_TIMEOUT", 3600)?,
             max_body_size: var("MAX_BODY_SIZE", "10m"),
+            upstream_ca_file: var("UPSTREAM_CA_FILE", "/etc/ssl/certs/ca-certificates.crt"),
             blocked_hosts,
             blocked_ips,
             recheck_interval_secs: num("RECHECK_INTERVAL_SECS", 900)?,
@@ -149,7 +153,15 @@ impl Config {
         if cfg.min_price_sats < 1 || cfg.max_price_sats < cfg.min_price_sats {
             anyhow::bail!("MIN_PRICE_SATS must be >= 1 and <= MAX_PRICE_SATS");
         }
-        // These two go straight into nginx config, so keep them to a safe shape.
+        // These go straight into nginx config, so keep them to a safe shape.
+        let ca_ok = cfg.upstream_ca_file.starts_with('/')
+            && cfg
+                .upstream_ca_file
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+        if !ca_ok {
+            anyhow::bail!("UPSTREAM_CA_FILE must be an absolute path (letters, digits, / . _ -)");
+        }
         let rate_ok = cfg
             .invoice_rate_limit
             .chars()

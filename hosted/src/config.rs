@@ -29,7 +29,8 @@ pub struct Config {
     pub admin_token: Option<String>,
     pub min_price_sats: i64,
     pub max_price_sats: i64,
-    /// Hard cap on how many APIs can exist at once.
+    /// Most APIs that can be live at once. As many again can be waiting for
+    /// their server check.
     pub max_apis: i64,
     /// New APIs one client IP may create per hour.
     pub signups_per_ip_per_hour: usize,
@@ -37,6 +38,11 @@ pub struct Config {
     pub writes_per_ip_per_hour: usize,
     /// Live form checks (API URL, Lightning address) one client IP may make per hour.
     pub checks_per_ip_per_hour: usize,
+    /// The same two limits for all clients together.
+    pub signups_per_hour: usize,
+    pub checks_per_hour: usize,
+    /// An API that never passes its server check is deleted after this long.
+    pub unverified_ttl_days: i64,
     /// Read the client IP from `X-Real-IP` (set it in the nginx in front).
     pub trust_proxy: bool,
     /// `l402_invoice_rate_limit` written into every gateway location.
@@ -86,6 +92,20 @@ fn flag(name: &str, default: bool) -> bool {
         ),
         Err(_) => default,
     }
+}
+
+/// `30r/m`: a number per second, minute or hour.
+fn rate_ok(s: &str) -> bool {
+    ["r/s", "r/m", "r/h"]
+        .iter()
+        .find_map(|unit| s.strip_suffix(unit))
+        .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0) && !n.starts_with('+'))
+}
+
+/// `10m`: an nginx size, in bytes or with a k, m or g suffix.
+fn size_ok(s: &str) -> bool {
+    let n = s.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(s);
+    n.parse::<u32>().is_ok() && !n.starts_with('+')
 }
 
 impl Config {
@@ -140,6 +160,9 @@ impl Config {
             signups_per_ip_per_hour: num("SIGNUPS_PER_IP_PER_HOUR", 5)?,
             writes_per_ip_per_hour: num("WRITES_PER_IP_PER_HOUR", 60)?,
             checks_per_ip_per_hour: num("CHECKS_PER_IP_PER_HOUR", 120)?,
+            signups_per_hour: num("SIGNUPS_PER_HOUR", 200)?,
+            checks_per_hour: num("CHECKS_PER_HOUR", 5000)?,
+            unverified_ttl_days: num("UNVERIFIED_TTL_DAYS", 7)?,
             trust_proxy: flag("TRUST_PROXY", true),
             invoice_rate_limit: var("INVOICE_RATE_LIMIT", "30r/m"),
             macaroon_timeout: num("MACAROON_TIMEOUT", 3600)?,
@@ -162,14 +185,33 @@ impl Config {
         if !ca_ok {
             anyhow::bail!("UPSTREAM_CA_FILE must be an absolute path (letters, digits, / . _ -)");
         }
-        let rate_ok = cfg
-            .invoice_rate_limit
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '/');
-        let size_ok = cfg.max_body_size.chars().all(|c| c.is_ascii_alphanumeric());
-        if !rate_ok || !size_ok {
-            anyhow::bail!("INVOICE_RATE_LIMIT / MAX_BODY_SIZE contain unexpected characters");
+        if !rate_ok(&cfg.invoice_rate_limit) {
+            anyhow::bail!("INVOICE_RATE_LIMIT must look like 30r/m (r/s, r/m or r/h)");
+        }
+        if !size_ok(&cfg.max_body_size) {
+            anyhow::bail!("MAX_BODY_SIZE must look like 10m (a number, then k, m or g)");
         }
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nginx_value_shapes() {
+        for good in ["30r/m", "1r/s", "500r/h"] {
+            assert!(rate_ok(good), "{good}");
+        }
+        for bad in ["", "r/m", "30", "30r/d", "0r/m", "+3r/m", "3r/m;", " 3r/m"] {
+            assert!(!rate_ok(bad), "{bad:?}");
+        }
+        for good in ["10m", "512k", "1G", "1048576"] {
+            assert!(size_ok(good), "{good}");
+        }
+        for bad in ["", "m", "10mb", "10 m", "-1", "+1m"] {
+            assert!(!size_ok(bad), "{bad:?}");
+        }
     }
 }

@@ -9,7 +9,7 @@
 //!   cannot break out of a directive (`;`, `{`, `"`, `$`, whitespace, ...).
 
 use crate::config::Config;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -318,15 +318,35 @@ pub struct LnInfo {
     pub max_sats: Option<i64>,
 }
 
+/// A payRequest can carry an avatar of up to about 136 KB (LUD-06).
+const MAX_PAY_REQUEST: usize = 256 * 1024;
+
+/// Read a response body, or `None` if it is larger than `max`: the server at
+/// the other end is untrusted and could stream forever.
+pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        out.extend_from_slice(&chunk);
+        if out.len() > max {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Look up a Lightning address and check it accepts Lightning payments.
-pub async fn lookup_lightning_address(
-    addr: &str,
-    cfg: &Config,
-    http: &reqwest::Client,
-) -> Result<LnInfo, Invalid> {
+pub async fn lookup_lightning_address(addr: &str, cfg: &Config) -> Result<LnInfo, Invalid> {
     let (user, domain) = parse_lightning_address(addr)?;
     // Same SSRF rule as upstreams: we are about to make a request there.
-    resolve_public(&domain, 443, cfg).await?;
+    // Connect to the address we checked: a second lookup could answer differently.
+    let ip = resolve_public(&domain, 443, cfg).await?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .user_agent("ngx-l402-hosted/0.1")
+        .resolve(&domain, SocketAddr::new(ip, 443))
+        .build()
+        .map_err(|_| Invalid("Internal error building HTTP client.".into()))?;
     let url = format!("https://{domain}/.well-known/lnurlp/{user}");
     let resp = match http.get(&url).send().await {
         Ok(r) => r,
@@ -341,9 +361,9 @@ pub async fn lookup_lightning_address(
             "{domain} doesn't know the Lightning address {user}@{domain}."
         ));
     }
-    let pr: PayRequest = match resp.json().await {
-        Ok(p) => p,
-        Err(_) => return invalid("The wallet's response wasn't a valid Lightning address reply."),
+    let body = read_capped(resp, MAX_PAY_REQUEST).await;
+    let Some(pr) = body.and_then(|b| serde_json::from_slice::<PayRequest>(&b).ok()) else {
+        return invalid("The wallet's response wasn't a valid Lightning address reply.");
     };
     if pr.status.as_deref() == Some("ERROR") {
         let why = pr.reason.unwrap_or_else(|| "unknown error".into());

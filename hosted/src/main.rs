@@ -23,7 +23,7 @@ use db::{ApiRecord, Db, Kind, Status, ToolPrice};
 use mcp::SecretCheck;
 use nginx::Applier;
 use rand::{Rng, RngCore};
-use ratelimit::Limiter;
+use ratelimit::{client_key, Limiter, EVERYONE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
@@ -37,7 +37,8 @@ struct AppState {
     db: Db,
     nginx: Applier,
     limiter: Limiter,
-    http: reqwest::Client,
+    /// Held while an API's record and nginx config change together.
+    writes: tokio::sync::Mutex<()>,
 }
 
 type Shared = Arc<AppState>;
@@ -49,6 +50,7 @@ enum ApiError {
     Unauthorized,
     Forbidden(String),
     NotFound,
+    Conflict,
     TooMany,
     Unavailable(String),
     Internal,
@@ -77,6 +79,10 @@ impl IntoResponse for ApiError {
             ),
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "No API with that id.".into()),
+            ApiError::Conflict => (
+                StatusCode::CONFLICT,
+                "This API was changed at the same time. Reload the page and try again.".into(),
+            ),
             ApiError::TooMany => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests. Try again later.".into(),
@@ -151,11 +157,106 @@ fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
 }
 
 fn rate_limit(st: &AppState, ip: IpAddr, bucket: &'static str, max: usize) -> ApiResult<()> {
-    if st.limiter.check(ip, bucket, max, Duration::from_secs(3600)) {
+    if st
+        .limiter
+        .check(client_key(ip), bucket, max, Duration::from_secs(3600))
+    {
         Ok(())
     } else {
         Err(ApiError::TooMany)
     }
+}
+
+/// Run a change to the end even if the client hangs up, so the database and
+/// the nginx config can't be left disagreeing.
+async fn finish<T: Send + 'static>(
+    change: impl std::future::Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::spawn(change).await.unwrap_or_else(|e| {
+        tracing::error!("change failed: {e}");
+        Err(ApiError::Internal)
+    })
+}
+
+/// Change one API. `change` gets the record as it is now, not as it was before
+/// any slow checks, and nothing else can change it until this is done.
+async fn commit(
+    st: &Shared,
+    slug: &str,
+    change: impl FnOnce(&AppState, &mut ApiRecord) -> ApiResult<()> + Send + 'static,
+) -> ApiResult<ApiRecord> {
+    let (st, slug) = (st.clone(), slug.to_string());
+    finish(async move {
+        let _guard = st.writes.lock().await;
+        let old = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
+        let mut api = old.clone();
+        change(&st, &mut api)?;
+        if let Err(e) = st
+            .nginx
+            .apply(vec![(slug.clone(), nginx::render(&api, &st.cfg))])
+            .await
+        {
+            tracing::error!(%slug, "change failed: {e}");
+            return Err(ApiError::Unavailable(
+                "The gateway couldn't apply that change. Nothing was changed.".into(),
+            ));
+        }
+        if let Err(e) = st.db.update(&api) {
+            let undo = vec![(slug.clone(), nginx::render(&old, &st.cfg))];
+            if let Err(e) = st.nginx.apply(undo).await {
+                tracing::error!(%slug, "undoing the change failed: {e}");
+            }
+            return Err(e.into());
+        }
+        api.updated_at = db::now();
+        Ok(api)
+    })
+    .await
+}
+
+/// Delete one API: its location first, so it can't serve without a record.
+async fn remove(st: &Shared, slug: &str) -> ApiResult<()> {
+    let (st, slug) = (st.clone(), slug.to_string());
+    finish(async move {
+        let _guard = st.writes.lock().await;
+        st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
+        if let Err(e) = st.nginx.apply(vec![(slug.clone(), None)]).await {
+            tracing::error!(%slug, "delete failed: {e}");
+            return Err(ApiError::Unavailable(
+                "The gateway couldn't remove this API. Please try again.".into(),
+            ));
+        }
+        st.db.delete(&slug)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Refuse when `verified` (or waiting) APIs already fill the beta.
+fn room_for(st: &AppState, verified: bool) -> ApiResult<()> {
+    if st.db.count(verified)? >= st.cfg.max_apis {
+        return Err(ApiError::Unavailable(
+            "The hosted beta is full right now. Try again later.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn not_disabled(api: &ApiRecord) -> ApiResult<()> {
+    if api.status != Status::Disabled {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(format!(
+        "This API was disabled: {}",
+        api.status_reason
+            .as_deref()
+            .unwrap_or("contact the ngx-l402 team")
+    )))
+}
+
+/// A limit for all clients together, so many addresses don't add up to more.
+fn rate_limit_everyone(st: &AppState, bucket: &'static str, max: usize) -> ApiResult<()> {
+    rate_limit(st, EVERYONE, bucket, max)
 }
 
 /// Load an API and check its manage token.
@@ -249,7 +350,7 @@ fn all_prices(default: i64, tools: &[ToolPrice]) -> Vec<i64> {
 
 /// Check the Lightning address can receive every price. Returns the normalised address.
 async fn check_ln_all(st: &AppState, addr: &str, prices: &[i64]) -> ApiResult<String> {
-    let info = validate::lookup_lightning_address(addr, &st.cfg, &st.http).await?;
+    let info = validate::lookup_lightning_address(addr, &st.cfg).await?;
     for p in prices {
         validate::check_price_fits(&info, *p)?;
     }
@@ -382,11 +483,9 @@ async fn create(
     if !req.accept_terms {
         return Err(ApiError::Bad("Please accept the beta terms.".into()));
     }
-    if st.db.count()? >= st.cfg.max_apis {
-        return Err(ApiError::Unavailable(
-            "The hosted beta is full right now. Try again later.".into(),
-        ));
-    }
+    rate_limit_everyone(&st, "signup", st.cfg.signups_per_hour)?;
+    room_for(&st, true)?;
+    room_for(&st, false)?;
 
     let name = validate::validate_name(&req.name)?;
     let price = validate::validate_price(req.price_sats, &st.cfg)?;
@@ -397,14 +496,10 @@ async fn create(
     let ln = check_ln_all(&st, &req.lightning_address, &all_prices(price, &tools)).await?;
     let (up, pinned, info) = check_upstream_of(&st, req.kind, &req.upstream_url, None).await?;
 
-    let mut slug = new_slug();
-    while st.db.get(&slug)?.is_some() {
-        slug = new_slug();
-    }
     let token = random_b64(32);
     let now = db::now();
-    let api = ApiRecord {
-        slug: slug.clone(),
+    let mut api = ApiRecord {
+        slug: new_slug(),
         name: if !name.is_empty() {
             name
         } else {
@@ -431,18 +526,29 @@ async fn create(
         verified: false,
     };
 
-    st.db.insert(&api)?;
-    let rendered = nginx::render(&api, &st.cfg);
-    if let Err(e) = st.nginx.apply(vec![(slug.clone(), rendered)]).await {
-        let _ = st.db.delete(&slug);
-        tracing::error!(%slug, "create failed: {e}");
-        return Err(ApiError::Unavailable(
-            "The gateway couldn't load this API. Nothing was saved; please try again.".into(),
-        ));
-    }
-    tracing::info!(%slug, upstream = %api.upstream_url, price, %ip, "api created");
+    let shared = st.clone();
+    let api = finish(async move {
+        let st = shared;
+        let _guard = st.writes.lock().await;
+        room_for(&st, false)?;
+        while st.db.get(&api.slug)?.is_some() {
+            api.slug = new_slug();
+        }
+        st.db.insert(&api)?;
+        let location = vec![(api.slug.clone(), nginx::render(&api, &st.cfg))];
+        if let Err(e) = st.nginx.apply(location).await {
+            let _ = st.db.delete(&api.slug);
+            tracing::error!(slug = %api.slug, "create failed: {e}");
+            return Err(ApiError::Unavailable(
+                "The gateway couldn't load this API. Nothing was saved; please try again.".into(),
+            ));
+        }
+        Ok(api)
+    })
+    .await?;
+    tracing::info!(slug = %api.slug, upstream = %api.upstream_url, price, %ip, "api created");
 
-    let manage_url = format!("{}#manage={}.{}", st.cfg.manage_base_url, slug, token);
+    let manage_url = format!("{}#manage={}.{}", st.cfg.manage_base_url, api.slug, token);
     Ok((
         StatusCode::CREATED,
         Json(CreateResp {
@@ -486,46 +592,41 @@ async fn update_api(
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "write", st.cfg.writes_per_ip_per_hour)?;
     let old = authorize(&st, &slug, &headers)?;
-    if old.status == Status::Disabled {
-        return Err(ApiError::Forbidden(format!(
-            "This API was disabled: {}",
-            old.status_reason
-                .clone()
-                .unwrap_or_else(|| "contact the ngx-l402 team".into())
-        )));
-    }
+    not_disabled(&old)?;
 
-    let mut api = old.clone();
+    // Checks that use the network come first, against the record as it is now.
+    let mut new = old.clone();
     if let Some(n) = &req.name {
         let n = validate::validate_name(n)?;
         if !n.is_empty() {
-            api.name = n;
+            new.name = n;
         }
     }
     if let Some(p) = req.price_sats {
-        api.price_sats = validate::validate_price(p, &st.cfg)?;
+        new.price_sats = validate::validate_price(p, &st.cfg)?;
     }
     if let Some(t) = &req.tools {
-        if api.kind != Kind::Mcp {
+        if new.kind != Kind::Mcp {
             return Err(ApiError::Bad(
                 "Tool prices only apply to MCP servers.".into(),
             ));
         }
-        api.tools = validate_tools(t, &st.cfg)?;
+        new.tools = validate_tools(t, &st.cfg)?;
     }
     let new_url = req.upstream_url.as_deref().unwrap_or(&old.upstream_url);
-    if new_url != old.upstream_url || (req.rediscover && api.kind == Kind::Mcp) {
+    let checked = new_url != old.upstream_url || (req.rediscover && new.kind == Kind::Mcp);
+    if checked {
         let (up, pinned, info) =
-            check_upstream_of(&st, api.kind, new_url, Some(&old.origin_secret)).await?;
+            check_upstream_of(&st, new.kind, new_url, Some(&old.origin_secret)).await?;
         if up.url() != old.upstream_url {
             // Another server: it has to show the secret check too. If it
             // already has one, the endpoint stays live.
-            api.verified = secret_check(&up, pinned, &old).await? == SecretCheck::Enforced;
+            new.verified = secret_check(&up, pinned, &old).await? == SecretCheck::Enforced;
         }
-        api.upstream_url = up.url();
-        api.pinned_ip = pinned.to_string();
+        new.upstream_url = up.url();
+        new.pinned_ip = pinned.to_string();
         if let Some(i) = info {
-            api.headers_enforced = i.headers_enforced;
+            new.headers_enforced = i.headers_enforced;
         }
     }
     let ln_input = req
@@ -533,25 +634,60 @@ async fn update_api(
         .as_deref()
         .unwrap_or(&old.lightning_address);
     if req.lightning_address.is_some()
-        || all_prices(api.price_sats, &api.tools) != all_prices(old.price_sats, &old.tools)
+        || all_prices(new.price_sats, &new.tools) != all_prices(old.price_sats, &old.tools)
     {
         // A new price can fall outside the wallet's min/max, so re-check either way.
-        api.lightning_address =
-            check_ln_all(&st, ln_input, &all_prices(api.price_sats, &api.tools)).await?;
+        new.lightning_address =
+            check_ln_all(&st, ln_input, &all_prices(new.price_sats, &new.tools)).await?;
     }
-    if let Some(p) = req.paused {
-        api.status = if p { Status::Paused } else { Status::Active };
+    if req.paused == Some(false) && old.status == Status::Paused && !checked {
+        // Paused APIs aren't re-checked, so the server may have moved meanwhile.
+        let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
+        new.pinned_ip = validate::resolve_public(&up.host, up.port, &st.cfg)
+            .await?
+            .to_string();
     }
 
-    let rendered = nginx::render(&api, &st.cfg);
-    if let Err(e) = st.nginx.apply(vec![(slug.clone(), rendered)]).await {
-        tracing::error!(%slug, "update failed: {e}");
-        return Err(ApiError::Unavailable(
-            "The gateway couldn't apply that change. Nothing was changed.".into(),
-        ));
-    }
-    st.db.update(&api)?;
-    api.updated_at = db::now();
+    let api = commit(&st, &slug, move |st, api| {
+        // An admin may have disabled it during the checks.
+        not_disabled(api)?;
+        let settings = |a: &ApiRecord| {
+            (
+                a.upstream_url.clone(),
+                a.lightning_address.clone(),
+                a.price_sats,
+                a.tools.clone(),
+            )
+        };
+        // The checks above were for these settings together.
+        if settings(api) != settings(&old) {
+            return Err(ApiError::Conflict);
+        }
+        if new.upstream_url != old.upstream_url {
+            if new.verified && !api.verified {
+                room_for(st, true)?;
+            }
+            api.verified = new.verified;
+        }
+        if req.name.is_some() {
+            api.name = new.name;
+        }
+        api.upstream_url = new.upstream_url;
+        api.lightning_address = new.lightning_address;
+        api.price_sats = new.price_sats;
+        api.tools = new.tools;
+        if new.pinned_ip != old.pinned_ip {
+            api.pinned_ip = new.pinned_ip;
+        }
+        if checked {
+            api.headers_enforced = new.headers_enforced;
+        }
+        if let Some(p) = req.paused {
+            api.status = if p { Status::Paused } else { Status::Active };
+        }
+        Ok(())
+    })
+    .await?;
     tracing::info!(%slug, %ip, "api updated");
     Ok(Json(view(&st, &api, false)))
 }
@@ -565,13 +701,7 @@ async fn delete_api(
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "write", st.cfg.writes_per_ip_per_hour)?;
     authorize(&st, &slug, &headers)?;
-    if let Err(e) = st.nginx.apply(vec![(slug.clone(), None)]).await {
-        tracing::error!(%slug, "delete failed: {e}");
-        return Err(ApiError::Unavailable(
-            "The gateway couldn't remove this API. Please try again.".into(),
-        ));
-    }
-    st.db.delete(&slug)?;
+    remove(&st, &slug).await?;
     tracing::info!(%slug, %ip, "api deleted");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -624,6 +754,7 @@ async fn check_upstream(
 ) -> ApiResult<Json<CheckUpstreamResp>> {
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
+    rate_limit_everyone(&st, "check", st.cfg.checks_per_hour)?;
     // Try MCP first: the exact URL, then fall back to a plain reachability check.
     let mcp_up = validate::parse_mcp_upstream(&req.upstream_url, &st.cfg)?;
     let pinned = validate::resolve_public(&mcp_up.host, mcp_up.port, &st.cfg).await?;
@@ -677,23 +808,21 @@ async fn verify(
     let pinned: IpAddr = checked.pinned_ip.parse().map_err(|_| ApiError::Internal)?;
     let result = secret_check(&up, pinned, &checked).await?;
 
-    // The check takes seconds. Apply its result to the API as it is now, and
-    // only if it still points at the server we checked.
-    let mut api = authorize(&st, &slug, &headers)?;
-    if result == SecretCheck::Enforced && !api.verified && api.upstream_url == checked.upstream_url
-    {
-        api.verified = true;
-        let rendered = nginx::render(&api, &st.cfg);
-        if let Err(e) = st.nginx.apply(vec![(slug.clone(), rendered)]).await {
-            tracing::error!(%slug, "go-live failed: {e}");
-            return Err(ApiError::Unavailable(
-                "Your server passed, but the gateway couldn't load this API. Please try again."
-                    .into(),
-            ));
-        }
-        st.db.update(&api)?;
-        tracing::info!(%slug, %ip, "upstream verified");
-    }
+    let api = if result == SecretCheck::Enforced && !checked.verified {
+        let api = commit(&st, &slug, move |st, api| {
+            // Only if it still points at the server we checked.
+            if !api.verified && api.upstream_url == checked.upstream_url {
+                room_for(st, true)?;
+                api.verified = true;
+            }
+            Ok(())
+        })
+        .await?;
+        tracing::info!(%slug, %ip, live = api.verified, "upstream passed its check");
+        api
+    } else {
+        authorize(&st, &slug, &headers)?
+    };
     Ok(Json(VerifyResp {
         result,
         api: view(&st, &api, false),
@@ -733,8 +862,8 @@ async fn check_lightning(
 ) -> ApiResult<Json<validate::LnInfo>> {
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
-    let info =
-        validate::lookup_lightning_address(&req.lightning_address, &st.cfg, &st.http).await?;
+    rate_limit_everyone(&st, "check", st.cfg.checks_per_hour)?;
+    let info = validate::lookup_lightning_address(&req.lightning_address, &st.cfg).await?;
     if let Some(p) = req.price_sats {
         validate::check_price_fits(&info, p)?;
     }
@@ -763,19 +892,17 @@ async fn admin_disable(
     body: Option<Json<DisableReq>>,
 ) -> ApiResult<Json<ApiView>> {
     admin(&st, &headers)?;
-    let mut api = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
     let reason = body.map(|b| b.0.reason).unwrap_or_default();
-    api.status = Status::Disabled;
-    api.status_reason = Some(if reason.trim().is_empty() {
-        "disabled by admin".into()
-    } else {
-        reason
-    });
-    st.nginx
-        .apply(vec![(slug.clone(), None)])
-        .await
-        .map_err(|e| ApiError::Unavailable(e.0))?;
-    st.db.update(&api)?;
+    let api = commit(&st, &slug, move |_, api| {
+        api.status = Status::Disabled;
+        api.status_reason = Some(if reason.trim().is_empty() {
+            "disabled by admin".into()
+        } else {
+            reason
+        });
+        Ok(())
+    })
+    .await?;
     tracing::warn!(%slug, "api disabled by admin");
     Ok(Json(view(&st, &api, true)))
 }
@@ -786,20 +913,32 @@ async fn admin_enable(
     headers: HeaderMap,
 ) -> ApiResult<Json<ApiView>> {
     admin(&st, &headers)?;
-    let mut api = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
-    let up = nginx::upstream_of(&api, &st.cfg).ok_or(ApiError::Internal)?;
-    api.pinned_ip = validate::resolve_public(&up.host, up.port, &st.cfg)
-        .await?
-        .to_string();
-    api.status = Status::Active;
-    api.status_reason = None;
-    st.nginx
-        .apply(vec![(slug.clone(), nginx::render(&api, &st.cfg))])
-        .await
-        .map_err(|e| ApiError::Unavailable(e.0))?;
-    st.db.update(&api)?;
+    let old = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
+    let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
+    let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+    let api = commit(&st, &slug, move |_, api| {
+        if api.upstream_url != old.upstream_url {
+            return Err(ApiError::Conflict);
+        }
+        api.pinned_ip = pinned.to_string();
+        api.status = Status::Active;
+        api.status_reason = None;
+        Ok(())
+    })
+    .await?;
     tracing::info!(%slug, "api re-enabled by admin");
     Ok(Json(view(&st, &api, true)))
+}
+
+async fn admin_delete(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    admin(&st, &headers)?;
+    remove(&st, &slug).await?;
+    tracing::warn!(%slug, "api deleted by admin");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------- background
@@ -826,35 +965,51 @@ async fn sync_all(st: &AppState) -> anyhow::Result<()> {
 /// private address, take that API offline; if its IPs moved, re-pin.
 async fn recheck_upstreams(st: &AppState) {
     let Ok(apis) = st.db.all() else { return };
-    let mut changes = Vec::new();
-    let mut updated = Vec::new();
-    for mut api in apis.into_iter().filter(|a| a.status == Status::Active) {
+    let mut found = Vec::new();
+    for api in apis.into_iter().filter(|a| a.status == Status::Active) {
         let Some(up) = nginx::upstream_of(&api, &st.cfg) else {
             continue;
         };
         match validate::resolve_all_public(&up.host, up.port, &st.cfg).await {
             Ok(addrs) => {
                 let pinned: Option<IpAddr> = api.pinned_ip.parse().ok();
-                if pinned.is_some_and(|p| addrs.contains(&p)) {
-                    continue;
+                if !pinned.is_some_and(|p| addrs.contains(&p)) {
+                    found.push((api, Some(addrs[0])));
                 }
-                tracing::info!(slug = %api.slug, new = %addrs[0], "upstream IP changed, re-pinning");
-                api.pinned_ip = addrs[0].to_string();
             }
-            Err(validate::ResolveError::NotPublic) => {
-                tracing::warn!(slug = %api.slug, "upstream now resolves to a non-public address, disabling");
-                api.status = Status::Disabled;
-                api.status_reason =
-                    Some("The API's domain now points to a private address.".into());
-            }
+            Err(validate::ResolveError::NotPublic) => found.push((api, None)),
             // Transient DNS trouble: keep serving the IP we already validated.
-            Err(validate::ResolveError::Failed(_)) => continue,
+            Err(validate::ResolveError::Failed(_)) => {}
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+
+    // The lookups took a while: leave alone any API that changed meanwhile.
+    let _guard = st.writes.lock().await;
+    let mut changes = Vec::new();
+    let mut updated = Vec::new();
+    for (seen, new_ip) in found {
+        let Ok(Some(mut api)) = st.db.get(&seen.slug) else {
+            continue;
+        };
+        if api.status != Status::Active
+            || api.upstream_url != seen.upstream_url
+            || api.pinned_ip != seen.pinned_ip
+        {
+            continue;
+        }
+        if let Some(ip) = new_ip {
+            tracing::info!(slug = %api.slug, new = %ip, "upstream IP changed, re-pinning");
+            api.pinned_ip = ip.to_string();
+        } else {
+            tracing::warn!(slug = %api.slug, "upstream now resolves to a non-public address, disabling");
+            api.status = Status::Disabled;
+            api.status_reason = Some("The API's domain now points to a private address.".into());
         }
         changes.push((api.slug.clone(), nginx::render(&api, &st.cfg)));
         updated.push(api);
-    }
-    if changes.is_empty() {
-        return;
     }
     match st.nginx.apply(changes).await {
         Ok(()) => {
@@ -865,6 +1020,28 @@ async fn recheck_upstreams(st: &AppState) {
             }
         }
         Err(e) => tracing::error!("applying recheck changes failed: {e}"),
+    }
+}
+
+/// Delete APIs that never passed their server check, so abandoned and
+/// throwaway signups don't use up the beta.
+async fn expire_unverified(st: &AppState) {
+    let _guard = st.writes.lock().await;
+    let before = db::now() - st.cfg.unverified_ttl_days * 86_400;
+    let slugs = match st.db.stale_unverified(before) {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => return,
+        Err(e) => return tracing::error!("finding expired APIs failed: {e:#}"),
+    };
+    let gone = slugs.iter().map(|s| (s.clone(), None)).collect();
+    if let Err(e) = st.nginx.apply(gone).await {
+        return tracing::error!("removing expired APIs failed: {e}");
+    }
+    for slug in &slugs {
+        match st.db.delete(slug) {
+            Ok(()) => tracing::info!(%slug, "unverified api expired"),
+            Err(e) => tracing::error!(%slug, "deleting expired API failed: {e:#}"),
+        }
     }
 }
 
@@ -880,16 +1057,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = Config::from_env()?;
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(6))
-        .user_agent("ngx-l402-hosted/0.1")
-        .build()?;
     let st = Arc::new(AppState {
         db: Db::open(&cfg.database_path)?,
         nginx: Applier::new(&cfg)?,
         limiter: Limiter::new(),
-        http,
+        writes: tokio::sync::Mutex::new(()),
         cfg,
     });
 
@@ -905,6 +1077,7 @@ async fn main() -> anyhow::Result<()> {
         loop {
             tick.tick().await;
             recheck_upstreams(&bg).await;
+            expire_unverified(&bg).await;
             bg.limiter.prune(Duration::from_secs(3600));
         }
     });
@@ -935,6 +1108,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/apis/{slug}/verify", post(verify))
         .route("/api/apis/{slug}/tools", post(read_tools))
         .route("/api/admin/apis", get(admin_list))
+        .route(
+            "/api/admin/apis/{slug}",
+            axum::routing::delete(admin_delete),
+        )
         .route("/api/admin/apis/{slug}/disable", post(admin_disable))
         .route("/api/admin/apis/{slug}/enable", post(admin_enable))
         .layer(DefaultBodyLimit::max(16 * 1024))

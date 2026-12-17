@@ -3,6 +3,10 @@
 name: ngx-l402-hosted-dev
 
 services:
+  # Remembers used payments, like in production.
+  redis:
+    image: redis:7.2
+
   gateway:
     container_name: l402-gateway-dev
     # The released image, so MCP locations (l402_mcp_legacy, 1.4.1+) work whatever
@@ -20,7 +24,10 @@ services:
       # Fallback only: every hosted API sets its own l402_lnurl_addr.
       - LNURL_ADDRESS=${LNURL_ADDRESS:-hello@getalby.com}
       - ROOT_KEY=${ROOT_KEY:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef}
+      - REDIS_URL=redis://redis:6379
       - RUST_LOG=info
+    depends_on:
+      - redis
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
       # ngx-l402-hosted writes one <id>.conf per API here (on the host).

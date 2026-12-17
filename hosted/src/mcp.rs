@@ -5,7 +5,7 @@
 //! Every request goes to the IP we validated and pinned, never follows a
 //! redirect, and reads at most `MAX_BODY` bytes, because the URL is untrusted.
 
-use crate::validate::{Invalid, Upstream};
+use crate::validate::{read_capped, Invalid, Upstream};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
@@ -93,19 +93,6 @@ fn client(up: &Upstream, ip: IpAddr) -> Result<reqwest::Client, Invalid> {
     }
     b.build()
         .map_err(|_| Invalid("Internal error building HTTP client.".into()))
-}
-
-/// Read a response body, capped. Streamable HTTP may answer with JSON or with
-/// an event stream; either way the server closes it after our one response.
-async fn read_capped(mut resp: reqwest::Response) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        out.extend_from_slice(&chunk);
-        if out.len() > MAX_BODY {
-            return None;
-        }
-    }
-    Some(out)
 }
 
 /// The JSON-RPC message with this `id`, from a JSON body or an SSE stream.
@@ -210,7 +197,8 @@ impl Session {
         }
         let resp = req.send().await.ok()?;
         let ok = resp.status().is_success();
-        let msg = find_message(&read_capped(resp).await?, &json!(99)).unwrap_or(Value::Null);
+        let msg =
+            find_message(&read_capped(resp, MAX_BODY).await?, &json!(99)).unwrap_or(Value::Null);
         if ok && msg.get("result").is_some() {
             return Some(Ok(()));
         }
@@ -228,7 +216,7 @@ impl Session {
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let resp = self.post(&body).send().await.map_err(|_| ())?;
         let status = resp.status().as_u16();
-        let bytes = read_capped(resp).await.ok_or(())?;
+        let bytes = read_capped(resp, MAX_BODY).await.ok_or(())?;
         Ok(find_message(&bytes, &id).map(|m| (status, m)))
     }
 }
@@ -273,7 +261,7 @@ pub async fn discover(
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.len() <= 256 && v.chars().all(|c| c.is_ascii_graphic()))
         .map(str::to_string);
-    let Some(bytes) = read_capped(resp).await else {
+    let Some(bytes) = read_capped(resp, MAX_BODY).await else {
         return Ok(None);
     };
     let Some(init) = find_message(&bytes, &json!(1)) else {

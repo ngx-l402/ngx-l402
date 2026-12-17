@@ -111,6 +111,8 @@ fn redirects(api: &ApiRecord, up: &Upstream) -> String {
     let mut out = String::new();
     if api.kind == Kind::Http {
         let _ = writeln!(out, "    proxy_redirect             {} {public};", up.url());
+        // `Location: /v1/items` without a host.
+        let _ = writeln!(out, "    proxy_redirect             {} {public};", up.path);
     }
     if !up.is_ip_literal() {
         // Anything else on the same host: send it to the API's root.
@@ -148,14 +150,14 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
     } else {
         String::new()
     };
-    let (location, kind_block, allow_headers, expose_headers) = match api.kind {
+    let (location, kind_block, allow_methods, expose_headers) = match api.kind {
         Kind::Http => (
             format!("location ^~ /{slug}/"),
             format!(
                 "    client_max_body_size       {};\n    proxy_read_timeout         60s;\n",
                 cfg.max_body_size
             ),
-            "Authorization, X-Cashu, Content-Type",
+            "GET, HEAD, POST, PUT, PATCH, DELETE",
             "WWW-Authenticate, X-Cashu",
         ),
         Kind::Mcp => {
@@ -177,7 +179,7 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
                      proxy_set_header Connection          \"\";\n",
                     tools = tool_lines(api, "    "),
                 ),
-                "Authorization, X-Cashu, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID",
+                "GET, POST, DELETE",
                 "WWW-Authenticate, X-Cashu, Mcp-Session-Id",
             )
         }
@@ -202,7 +204,9 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
     proxy_hide_header Access-Control-Expose-Headers;
     proxy_hide_header Access-Control-Allow-Credentials;
     add_header Access-Control-Allow-Origin   $http_origin always;
-    add_header Access-Control-Allow-Headers  "{allow_headers}" always;
+    # Whatever the preflight asks for; nginx sends no header when it asks for none.
+    add_header Access-Control-Allow-Headers  $http_access_control_request_headers always;
+    add_header Access-Control-Allow-Methods  "{allow_methods}" always;
     add_header Access-Control-Expose-Headers "{expose_headers}" always;
     if ($request_method = OPTIONS) {{ return 204; }}
 {kind_block}
@@ -394,13 +398,20 @@ impl Applier {
         }
     }
 
-    /// Slugs that currently have a file on disk.
+    /// Slugs that currently have a file on disk. Only files this service wrote:
+    /// the directory may hold someone else's config too.
     pub async fn existing_slugs(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(mut rd) = tokio::fs::read_dir(&self.dir).await {
             while let Ok(Some(e)) = rd.next_entry().await {
                 if let Some(name) = e.file_name().to_str() {
-                    if let Some(slug) = name.strip_suffix(".conf") {
+                    let Some(slug) = name.strip_suffix(".conf") else {
+                        continue;
+                    };
+                    let ours = tokio::fs::read_to_string(e.path())
+                        .await
+                        .is_ok_and(|c| c.starts_with(&header_banner(slug)));
+                    if ours {
                         out.push(slug.to_string());
                     }
                 }
@@ -546,6 +557,7 @@ mod tests {
         assert!(out.contains(
             "proxy_redirect             ~*^https?://api\\.example\\.com(:[0-9]+)?/ /abcd2345/;"
         ));
+        assert!(out.contains("proxy_redirect             /v1/ /abcd2345/;"));
     }
 
     #[test]
@@ -560,6 +572,24 @@ mod tests {
         assert!(out.contains("proxy_ssl_verify on;"));
         assert!(out.contains("proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;"));
         assert!(out.contains("X-L402-Gateway-Secret \"f00d\""));
+    }
+
+    #[tokio::test]
+    async fn only_our_own_files_count_as_apis() {
+        let dir = std::env::temp_dir().join(format!("l402-hosted-{}", std::process::id()));
+        let mut c = cfg();
+        c.nginx_include_dir = dir.clone();
+        c.nginx_dry_run = true;
+        let applier = Applier::new(&c).unwrap();
+        let ours = render(&api(Status::Active), &c);
+        applier
+            .apply(vec![("abcd2345".into(), ours)])
+            .await
+            .unwrap();
+        std::fs::write(dir.join("default.conf"), "server {}").unwrap();
+        let found = applier.existing_slugs().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, ["abcd2345"]);
     }
 
     #[test]

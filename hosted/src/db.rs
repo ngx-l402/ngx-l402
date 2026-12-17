@@ -213,7 +213,7 @@ impl Db {
     }
 
     pub fn update(&self, a: &ApiRecord) -> anyhow::Result<()> {
-        self.lock().execute(
+        let rows = self.lock().execute(
             "UPDATE apis SET name=?2, upstream_url=?3, pinned_ip=?4, price_sats=?5,
                  lightning_address=?6, status=?7, status_reason=?8, updated_at=?9,
                  kind=?10, tools_json=?11, headers_enforced=?12, verified=?13
@@ -234,6 +234,7 @@ impl Db {
                 a.verified as i64
             ],
         )?;
+        anyhow::ensure!(rows == 1, "{} is not in the database", a.slug);
         Ok(())
     }
 
@@ -265,9 +266,23 @@ impl Db {
         Ok(rows)
     }
 
-    pub fn count(&self) -> anyhow::Result<i64> {
-        Ok(self
-            .lock()
-            .query_row("SELECT COUNT(*) FROM apis", [], |r| r.get(0))?)
+    /// How many APIs are in use (verified or not). Disabled ones don't count.
+    pub fn count(&self, verified: bool) -> anyhow::Result<i64> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM apis WHERE verified = ?1 AND status != 'disabled'",
+            params![verified as i64],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// APIs that aren't verified and haven't changed since `before`.
+    pub fn stale_unverified(&self, before: i64) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT slug FROM apis WHERE verified = 0 AND updated_at < ?1")?;
+        let rows = stmt
+            .query_map(params![before], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 }

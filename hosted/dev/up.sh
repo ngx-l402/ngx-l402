@@ -3,6 +3,7 @@
 #   gateway  nginx + ngx_l402 in Docker      http://localhost:8090
 #   backend  ngx-l402-hosted (cargo)         http://localhost:8787
 #   UI       monetize/ page (python3)        http://localhost:8001/monetize/
+# The page is in the website repo: SITE_DIR=path/to/ngx-l402.org hosted/dev/up.sh
 # Logs and the SQLite DB live in hosted/dev/.run/. Stop with hosted/dev/down.sh.
 set -euo pipefail
 
@@ -11,6 +12,8 @@ HOSTED="$(dirname "$DEV")"
 ROOT="$(dirname "$HOSTED")"
 RUN="$DEV/.run"
 GW_PORT=8090 API_PORT=8787 UI_PORT=8001
+# By default, a checkout of the website next to this repo.
+SITE_DIR="${SITE_DIR:-$ROOT/../ngx-l402.org}"
 mkdir -p "$RUN" "$DEV/conf.d"
 
 for t in docker cargo python3 curl; do
@@ -53,15 +56,20 @@ echo $! > "$RUN/backend.pid"
 for i in $(seq 1 20); do curl -fs "http://localhost:$API_PORT/healthz" >/dev/null && break; sleep 0.5; done
 curl -fs "http://localhost:$API_PORT/healthz" >/dev/null || { echo "backend didn't come up:"; tail -40 "$RUN/backend.log"; exit 1; }
 
-echo "==> UI: serving repo root on :$UI_PORT"
-nohup python3 -m http.server "$UI_PORT" --bind 127.0.0.1 --directory "$ROOT" > "$RUN/ui.log" 2>&1 &
-echo $! > "$RUN/ui.pid"
-sleep 1
+if [ -f "$SITE_DIR/monetize/index.html" ]; then
+  echo "==> UI: serving $SITE_DIR on :$UI_PORT"
+  nohup python3 -m http.server "$UI_PORT" --bind 127.0.0.1 --directory "$SITE_DIR" > "$RUN/ui.log" 2>&1 &
+  echo $! > "$RUN/ui.pid"
+  sleep 1
+  UI="http://localhost:$UI_PORT/monetize/?api=http://localhost:$API_PORT&gw=http://localhost:$GW_PORT"
+else
+  UI="not started: set SITE_DIR to a checkout of ngx-l402/ngx-l402.org"
+fi
 
 cat <<MSG
 
 Stack is up.
-  UI:       http://localhost:$UI_PORT/monetize/?api=http://localhost:$API_PORT&gw=http://localhost:$GW_PORT
+  UI:       $UI
   Backend:  http://localhost:$API_PORT/healthz      (log: hosted/dev/.run/backend.log)
   Gateway:  http://localhost:$GW_PORT/              (log: docker logs -f l402-gateway-dev)
   Admin:    curl -H "Authorization: Bearer \$ADMIN_TOKEN" localhost:$API_PORT/api/admin/apis

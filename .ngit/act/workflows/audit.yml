@@ -24,9 +24,10 @@ jobs:
 
       - name: Run cargo audit
         # Audit the dependency tree against the RustSec advisory database.
-        # The root scan covers the workspace lockfile only; stress-test is a
-        # standalone crate with its own Cargo.lock, so it gets an explicit
-        # scan of its own. (grpc-server builds lockless by design.)
+        # The root scan covers the workspace lockfile only; stress-test and
+        # hosted are standalone crates with their own Cargo.lock, so each gets
+        # an explicit scan of its own. (grpc-server builds lockless by design.)
         run: |
           cargo audit
           cargo audit --file stress-test/Cargo.lock
+          cargo audit --file hosted/Cargo.lock

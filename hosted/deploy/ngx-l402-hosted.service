@@ -1,0 +1,23 @@
+[Unit]
+Description=ngx-l402 hosted onboarding API
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+User=l402hosted
+Group=l402hosted
+EnvironmentFile=/etc/ngx-l402-hosted.env
+ExecStart=/usr/local/bin/ngx-l402-hosted
+WorkingDirectory=/var/lib/ngx-l402-hosted
+Restart=on-failure
+RestartSec=3
+
+# Hardening. The service only needs its database, the nginx include dir,
+# and sudo for `nginx -t` / `nginx -s reload` (so NoNewPrivileges stays off).
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ngx-l402-hosted /etc/nginx/l402-hosted
+
+[Install]
+WantedBy=multi-user.target

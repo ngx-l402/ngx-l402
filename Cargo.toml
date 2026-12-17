@@ -11,9 +11,9 @@ doctest = false
 
 [workspace]
 members = ["ngx_l402_core"]
-# grpc-server and stress-test are standalone crates built on their own; keep
-# them out of this workspace so they continue to build independently.
-exclude = ["grpc-server", "stress-test"]
+# grpc-server, stress-test and hosted are standalone crates built on their own;
+# keep them out of this workspace so they continue to build independently.
+exclude = ["grpc-server", "stress-test", "hosted"]
 
 [dependencies]
 ngx = { version = "0.5.1" }

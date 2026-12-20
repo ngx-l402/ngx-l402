@@ -74,3 +74,32 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
         env:
           NGINX_SOURCE_DIR: ${{ github.workspace }}/nginx-1.30.7
+
+  # A standalone crate outside the workspace, so the jobs above don't see it.
+  hosted:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hosted
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hosted
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked

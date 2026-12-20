@@ -108,29 +108,27 @@ fn version_guard(api: &ApiRecord, indent: &str) -> String {
 /// the pinned IP, while the upstream's redirects name its hostname.
 fn redirects(api: &ApiRecord, up: &Upstream) -> String {
     let public = public_path(api);
-    let mut out = String::new();
+    let path = up.path.replace('.', "\\.");
+    let host = if up.host.contains(':') {
+        format!("\\[{}\\]", up.host)
+    } else {
+        up.host.replace('.', "\\.")
+    };
+    // The upstream itself, with either scheme or none, and any port: servers
+    // behind a proxy often name the ones they see.
+    let own = format!("~*^(?:https?:)?//{host}(?::[0-9]+)?");
+    let mut rules = Vec::new();
     if api.kind == Kind::Http {
-        let _ = writeln!(out, "    proxy_redirect             {} {public};", up.url());
+        rules.push(format!("{own}{path}(.*)$ {public}$1"));
         // `Location: /v1/items` without a host. `//host/items` does name one.
-        let _ = if up.path == "/" {
-            writeln!(
-                out,
-                "    proxy_redirect             ~^/(?!/)(.*)$ {public}$1;"
-            )
-        } else {
-            writeln!(out, "    proxy_redirect             {} {public};", up.path)
-        };
+        rules.push(format!("~^(?!//){path}(.*)$ {public}$1"));
     }
-    if !up.is_ip_literal() {
-        // Anything else on the same host: send it to the API's root.
-        let host_re = up.host.replace('.', "\\.");
-        let _ = writeln!(
-            out,
-            "    proxy_redirect             ~*^(https?:)?//{host_re}(:[0-9]+)?/ /{}/;",
-            api.slug
-        );
-    }
-    out
+    // Anything else on the same host: send it to the API's root.
+    rules.push(format!("{own}/ /{}/", api.slug));
+    rules
+        .iter()
+        .map(|r| format!("    proxy_redirect             {r};\n"))
+        .collect()
 }
 
 fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> String {
@@ -559,19 +557,27 @@ mod tests {
 
     #[test]
     fn redirects_are_rewritten() {
-        let out = render(&api(Status::Active), &cfg()).unwrap();
-        assert!(out.contains("proxy_redirect             https://api.example.com/v1/ /abcd2345/;"));
-        assert!(out.contains(
-            "proxy_redirect             ~*^(https?:)?//api\\.example\\.com(:[0-9]+)?/ /abcd2345/;"
-        ));
-        assert!(out.contains("proxy_redirect             /v1/ /abcd2345/;"));
-
-        // `/` would match `//cdn.example.net/item` too, which is another host.
-        let mut root = api(Status::Active);
-        root.upstream_url = "https://api.example.com/".into();
-        let out = render(&root, &cfg()).unwrap();
-        assert!(out.contains("proxy_redirect             ~^/(?!/)(.*)$ /abcd2345/$1;"));
-        assert!(!out.contains("proxy_redirect             / "));
+        let rules = |upstream: &str| -> Vec<String> {
+            let mut a = api(Status::Active);
+            a.upstream_url = upstream.into();
+            let out = render(&a, &cfg()).unwrap();
+            out.lines()
+                .filter_map(|l| l.trim().strip_prefix("proxy_redirect "))
+                .map(|r| r.trim().into())
+                .collect()
+        };
+        assert_eq!(
+            rules("https://api.example.com/v1.0/"),
+            [
+                r"~*^(?:https?:)?//api\.example\.com(?::[0-9]+)?/v1\.0/(.*)$ /abcd2345/$1;",
+                r"~^(?!//)/v1\.0/(.*)$ /abcd2345/$1;",
+                r"~*^(?:https?:)?//api\.example\.com(?::[0-9]+)?/ /abcd2345/;",
+            ]
+        );
+        assert_eq!(
+            rules("http://[2606:4700::1111]:8080/")[0],
+            r"~*^(?:https?:)?//\[2606:4700::1111\](?::[0-9]+)?/(.*)$ /abcd2345/$1;"
+        );
     }
 
     #[test]

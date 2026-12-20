@@ -315,7 +315,7 @@ pub async fn discover(
             break;
         };
         listed |= result["tools"].is_array();
-        if modern_only {
+        if info.is_null() {
             info = result["_meta"]["io.modelcontextprotocol/serverInfo"].clone();
         }
         for t in result
@@ -581,11 +581,13 @@ mod tests {
             if msg["method"] != "tools/list" {
                 return reply(StatusCode::OK, json!({ "error": { "code": -32602 } }));
             }
-            let info = json!({ "io.modelcontextprotocol/serverInfo": { "name": "Shop" } });
-            reply(
-                StatusCode::OK,
-                json!({ "result": { "tools": [{ "name": "weather" }], "_meta": info } }),
-            )
+            let result = if msg["params"]["cursor"] == "2" {
+                json!({ "tools": [{ "name": "news" }] })
+            } else {
+                let info = json!({ "io.modelcontextprotocol/serverInfo": { "name": "Shop" } });
+                json!({ "tools": [{ "name": "weather" }], "nextCursor": "2", "_meta": info })
+            };
+            reply(StatusCode::OK, json!({ "result": result }))
         }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -604,7 +606,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.server_name, "Shop");
-        assert_eq!(found.tools[0].name, "weather");
+        let tools: Vec<_> = found.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tools, ["weather", "news"]);
         assert!(found.headers_enforced);
         let check = check_secret(&up, addr.ip(), true, "right", "wrong").await;
         assert_eq!(check.unwrap(), SecretCheck::Enforced);

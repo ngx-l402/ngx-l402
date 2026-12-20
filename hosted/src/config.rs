@@ -176,6 +176,9 @@ impl Config {
         if cfg.min_price_sats < 1 || cfg.max_price_sats < cfg.min_price_sats {
             anyhow::bail!("MIN_PRICE_SATS must be >= 1 and <= MAX_PRICE_SATS");
         }
+        if !(1..=36_500).contains(&cfg.unverified_ttl_days) {
+            anyhow::bail!("UNVERIFIED_TTL_DAYS must be between 1 and 36500");
+        }
         // These go straight into nginx config, so keep them to a safe shape.
         let ca_ok = cfg.upstream_ca_file.starts_with('/')
             && cfg

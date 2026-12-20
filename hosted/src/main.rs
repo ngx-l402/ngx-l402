@@ -664,8 +664,8 @@ async fn update_api(
             return Err(ApiError::Conflict);
         }
         if new.upstream_url != old.upstream_url {
-            if new.verified && !api.verified {
-                room_for(st, true)?;
+            if new.verified != api.verified {
+                room_for(st, new.verified)?;
             }
             api.verified = new.verified;
         }
@@ -739,7 +739,7 @@ struct CheckUpstreamReq {
 #[derive(Serialize)]
 struct CheckUpstreamResp {
     ok: bool,
-    /// `mcp` when the URL answered an MCP `initialize`, else `http`.
+    /// `mcp` when the URL answered as an MCP server, else `http`.
     kind: Kind,
     upstream_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -916,9 +916,13 @@ async fn admin_enable(
     let old = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
     let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
-    let api = commit(&st, &slug, move |_, api| {
+    let api = commit(&st, &slug, move |st, api| {
         if api.upstream_url != old.upstream_url {
             return Err(ApiError::Conflict);
+        }
+        // Disabled APIs don't count toward the beta cap.
+        if api.status == Status::Disabled {
+            room_for(st, api.verified)?;
         }
         api.pinned_ip = pinned.to_string();
         api.status = Status::Active;
@@ -1065,6 +1069,15 @@ async fn main() -> anyhow::Result<()> {
         cfg,
     });
 
+    // An empty database next to live endpoints is a lost or misplaced file, and
+    // the sync would delete them all.
+    if st.db.all()?.is_empty() && !st.nginx.existing_slugs().await.is_empty() {
+        anyhow::bail!(
+            "{} is empty, but {} has endpoints. Restore the database, or empty that directory to start over.",
+            st.cfg.database_path.display(),
+            st.cfg.nginx_include_dir.display()
+        );
+    }
     if let Err(e) = sync_all(&st).await {
         tracing::error!("initial nginx sync failed (will keep running): {e:#}");
     }

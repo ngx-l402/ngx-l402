@@ -168,6 +168,8 @@ impl Db {
             ("tools_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("headers_enforced", "INTEGER NOT NULL DEFAULT 0"),
             ("verified", "INTEGER NOT NULL DEFAULT 0"),
+            // Set by `update` when an API stops being verified.
+            ("was_verified", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !have.iter().any(|h| h == col) {
                 conn.execute_batch(&format!("ALTER TABLE apis ADD COLUMN {col} {def};"))?;
@@ -216,7 +218,8 @@ impl Db {
         let rows = self.lock().execute(
             "UPDATE apis SET name=?2, upstream_url=?3, pinned_ip=?4, price_sats=?5,
                  lightning_address=?6, status=?7, status_reason=?8, updated_at=?9,
-                 kind=?10, tools_json=?11, headers_enforced=?12, verified=?13
+                 kind=?10, tools_json=?11, headers_enforced=?12, verified=?13,
+                 was_verified=MAX(was_verified, verified) -- `verified` as it was
              WHERE slug=?1",
             params![
                 a.slug,
@@ -275,14 +278,55 @@ impl Db {
         )?)
     }
 
-    /// APIs that aren't verified and haven't changed since `before`.
+    /// APIs that were never verified and haven't changed since `before`.
     pub fn stale_unverified(&self, before: i64) -> anyhow::Result<Vec<String>> {
         let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT slug FROM apis WHERE verified = 0 AND updated_at < ?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT slug FROM apis WHERE verified = 0 AND was_verified = 0 AND updated_at < ?1",
+        )?;
         let rows = stmt
             .query_map(params![before], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_api_that_was_live_does_not_expire() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let mut api = ApiRecord {
+            slug: "was-live".into(),
+            name: "Weather".into(),
+            upstream_url: "https://api.example.com/".into(),
+            pinned_ip: "93.184.216.34".into(),
+            price_sats: 10,
+            lightning_address: "alice@getalby.com".into(),
+            origin_secret: "f00d".into(),
+            manage_token_hash: String::new(),
+            status: Status::Active,
+            status_reason: None,
+            created_ip: "1.2.3.4".into(),
+            created_at: 0,
+            updated_at: 0,
+            kind: Kind::Http,
+            tools: vec![],
+            headers_enforced: false,
+            verified: false,
+        };
+        db.insert(&api).unwrap();
+        db.insert(&ApiRecord {
+            slug: "never-live".into(),
+            ..api.clone()
+        })
+        .unwrap();
+        for verified in [true, false] {
+            api.verified = verified;
+            db.update(&api).unwrap();
+        }
+        assert_eq!(db.stale_unverified(i64::MAX).unwrap(), ["never-live"]);
     }
 }

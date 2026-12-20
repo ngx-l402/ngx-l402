@@ -17,7 +17,8 @@ pub const MAX_TOOLS: usize = 200;
 /// The protocol version we ask for. Servers on newer or older versions answer
 /// with one they support, which is all we need for discovery.
 const PROBE_VERSION: &str = "2025-06-18";
-/// The first version whose requests carry `Mcp-Method` and `Mcp-Name`.
+/// The first version whose requests carry `Mcp-Method` and `Mcp-Name`. It has no
+/// `initialize`, so a server that speaks nothing older refuses that.
 const HEADER_VERSION: &str = "2026-07-28";
 /// Sent with every request the gateway forwards.
 const SECRET_HEADER: &str = "X-L402-Gateway-Secret";
@@ -31,6 +32,16 @@ fn initialize() -> Value {
             "clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
         }
     })
+}
+
+/// A 2026-07-28 request, which says in `_meta` what `initialize` used to.
+fn modern(id: &Value, method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": HEADER_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
+    });
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
 }
 
 /// Text from the server, on one line: line breaks and tabs become spaces.
@@ -182,15 +193,11 @@ impl Session {
         header_method: &str,
         header_name: Option<&str>,
     ) -> Option<Result<(), Option<i64>>> {
-        let mut params = params.clone();
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": HEADER_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": { "name": "ngx-l402-hosted", "version": "0.1" }
-        });
-        let body = json!({ "jsonrpc": "2.0", "id": 99, "method": method, "params": params });
         let mut req = self
-            .post_as(&body, Some(HEADER_VERSION))
+            .post_as(
+                &modern(&json!(99), method, params.clone()),
+                Some(HEADER_VERSION),
+            )
             .header("Mcp-Method", header_method);
         if let Some(n) = header_name {
             req = req.header("Mcp-Name", n);
@@ -213,8 +220,13 @@ impl Session {
         method: &str,
         params: Value,
     ) -> Result<Option<(u16, Value)>, ()> {
-        let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        let resp = self.post(&body).send().await.map_err(|_| ())?;
+        let req = if self.version.as_deref() == Some(HEADER_VERSION) {
+            self.post(&modern(&id, method, params))
+                .header("Mcp-Method", method)
+        } else {
+            self.post(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+        };
+        let resp = req.send().await.map_err(|_| ())?;
         let status = resp.status().as_u16();
         let bytes = read_capped(resp, MAX_BODY).await.ok_or(())?;
         Ok(find_message(&bytes, &id).map(|m| (status, m)))
@@ -236,7 +248,7 @@ pub async fn discover(
         secret: secret.map(str::to_string),
     };
 
-    // 1. initialize
+    // 1. initialize. A server that refuses it may still speak 2026-07-28.
     let resp = match s.post(&initialize()).send().await {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
@@ -252,48 +264,43 @@ pub async fn discover(
             )))
         }
     };
-    if !resp.status().is_success() {
-        return Ok(None);
-    }
-    s.session_id = resp
+    let session_id = resp
         .headers()
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .filter(|v| v.len() <= 256 && v.chars().all(|c| c.is_ascii_graphic()))
         .map(str::to_string);
-    let Some(bytes) = read_capped(resp, MAX_BODY).await else {
-        return Ok(None);
+    let init = if resp.status().is_success() {
+        read_capped(resp, MAX_BODY)
+            .await
+            .and_then(|b| find_message(&b, &json!(1)))
+            .and_then(|m| m.get("result").cloned())
+    } else {
+        None
     };
-    let Some(init) = find_message(&bytes, &json!(1)) else {
-        return Ok(None);
-    };
-    let Some(result) = init.get("result") else {
-        return Ok(None);
-    };
-    let protocol_version = result
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .unwrap_or(PROBE_VERSION)
-        .chars()
-        .take(20)
-        .collect::<String>();
-    let info = result.get("serverInfo");
-    let text = |k: &str| {
-        one_line(
-            info.and_then(|i| i.get(k))
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            60,
-        )
-    };
-    let (server_name, server_version) = (text("name"), text("version"));
+    let modern_only = init.is_none();
+    let mut info = Value::Null;
+    let mut protocol_version = HEADER_VERSION.to_string();
+    if let Some(result) = init {
+        s.session_id = session_id;
+        info = result["serverInfo"].clone();
+        protocol_version = result["protocolVersion"]
+            .as_str()
+            .unwrap_or(PROBE_VERSION)
+            .chars()
+            .take(20)
+            .collect();
+    }
     s.version = Some(protocol_version.clone());
 
     // 2. initialized notification (a 202 with no body)
-    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    let _ = s.post(&note).send().await;
+    if !modern_only {
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let _ = s.post(&note).send().await;
+    }
 
     // 3. tools/list, following cursors
+    let mut listed = false;
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for page in 0..MAX_PAGES {
@@ -307,6 +314,10 @@ pub async fn discover(
         let Some(result) = msg.get("result") else {
             break;
         };
+        listed |= result["tools"].is_array();
+        if modern_only {
+            info = result["_meta"]["io.modelcontextprotocol/serverInfo"].clone();
+        }
         for t in result
             .get("tools")
             .and_then(Value::as_array)
@@ -338,8 +349,17 @@ pub async fn discover(
         }
     }
 
+    if modern_only && !listed {
+        return Ok(None);
+    }
+
     // 4. Does it reject headers that disagree with the body?
     let headers_enforced = s.enforces_headers().await;
+    if modern_only && !headers_enforced {
+        return Err(Invalid(
+            "This MCP server only speaks 2026-07-28 and answers requests whose Mcp-Method or Mcp-Name header disagrees with the body. The gateway prices calls by those headers, so your server has to refuse such requests, as the MCP spec requires.".into(),
+        ));
+    }
 
     // 5. End the session, best effort.
     if let Some(id) = &s.session_id {
@@ -352,9 +372,10 @@ pub async fn discover(
             .await;
     }
 
+    let text = |k: &str| one_line(info[k].as_str().unwrap_or(""), 60);
     Ok(Some(McpInfo {
-        server_name,
-        server_version,
+        server_name: text("name"),
+        server_version: text("version"),
         protocol_version,
         tools,
         headers_enforced,
@@ -396,7 +417,7 @@ fn classify_answer(status: u16, is_mcp: bool) -> Answer {
         200..=299 => Answer::Accepted,
         // An API base URL often has nothing at its root. Getting as far as a
         // redirect or a 404 still means the request was let in. An MCP server
-        // has to answer `initialize`.
+        // has to answer one of our requests.
         300..=399 | 400 | 404 | 405 if !is_mcp => Answer::Accepted,
         _ => Answer::Other,
     }
@@ -429,30 +450,44 @@ pub async fn check_secret(
     let c = client(up, ip)?;
     let mut answers = [Answer::Other; 3];
     for (answer, value) in answers.iter_mut().zip([None, Some(wrong), Some(secret)]) {
-        let mut req = if is_mcp {
+        let post = |body: &Value| {
             c.post(up.url())
                 .header("Accept", "application/json, text/event-stream")
-                .json(&initialize())
+                .json(body)
+        };
+        let requests = if is_mcp {
+            vec![
+                post(&initialize()),
+                // For a server that only speaks 2026-07-28.
+                post(&modern(&json!(1), "tools/list", json!({})))
+                    .header("MCP-Protocol-Version", HEADER_VERSION)
+                    .header("Mcp-Method", "tools/list"),
+            ]
         } else {
-            c.get(up.url())
+            vec![c.get(up.url())]
         };
-        if let Some(v) = value {
-            req = req.header(SECRET_HEADER, v);
-        }
-        *answer = match req.send().await {
-            Ok(r) => {
-                let a = classify_answer(r.status().as_u16(), is_mcp);
-                if let (true, Some(id)) = (is_mcp, r.headers().get("mcp-session-id")) {
-                    let mut end = c.delete(up.url()).header("Mcp-Session-Id", id);
-                    if let Some(v) = value {
-                        end = end.header(SECRET_HEADER, v);
-                    }
-                    let _ = end.send().await;
-                }
-                a
+        for mut req in requests {
+            if let Some(v) = value {
+                req = req.header(SECRET_HEADER, v);
             }
-            Err(_) => Answer::Unreachable,
-        };
+            *answer = match req.send().await {
+                Ok(r) => {
+                    let a = classify_answer(r.status().as_u16(), is_mcp);
+                    if let (true, Some(id)) = (is_mcp, r.headers().get("mcp-session-id")) {
+                        let mut end = c.delete(up.url()).header("Mcp-Session-Id", id);
+                        if let Some(v) = value {
+                            end = end.header(SECRET_HEADER, v);
+                        }
+                        let _ = end.send().await;
+                    }
+                    a
+                }
+                Err(_) => Answer::Unreachable,
+            };
+            if *answer != Answer::Other {
+                break;
+            }
+        }
         if *answer == Answer::Unreachable {
             break;
         }
@@ -517,6 +552,62 @@ mod tests {
         );
         assert_eq!(judge(Other, Refused, Accepted), SecretCheck::Unclear);
         assert_eq!(judge(Refused, Refused, Other), SecretCheck::Unclear);
+    }
+
+    #[tokio::test]
+    async fn servers_without_initialize_work() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::Json;
+
+        /// Speaks only 2026-07-28, and only with the gateway secret.
+        async fn server(h: HeaderMap, Json(msg): Json<Value>) -> (StatusCode, Json<Value>) {
+            let header = |k: &str| json!(h.get(k).map(|v| v.to_str().unwrap()));
+            let reply = |status, mut r: Value| {
+                r["id"] = msg["id"].clone();
+                (status, Json(r))
+            };
+            if header(SECRET_HEADER) != "right" {
+                return reply(StatusCode::UNAUTHORIZED, json!({}));
+            }
+            if header("mcp-protocol-version") != HEADER_VERSION
+                || header("mcp-method") != msg["method"]
+                || header("mcp-name") != msg["params"]["name"]
+            {
+                return reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": { "code": -32020 } }),
+                );
+            }
+            if msg["method"] != "tools/list" {
+                return reply(StatusCode::OK, json!({ "error": { "code": -32602 } }));
+            }
+            let info = json!({ "io.modelcontextprotocol/serverInfo": { "name": "Shop" } });
+            reply(
+                StatusCode::OK,
+                json!({ "result": { "tools": [{ "name": "weather" }], "_meta": info } }),
+            )
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/mcp", axum::routing::post(server));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let up = Upstream {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: "/mcp".into(),
+        };
+
+        let found = discover(&up, addr.ip(), Some("right"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.server_name, "Shop");
+        assert_eq!(found.tools[0].name, "weather");
+        assert!(found.headers_enforced);
+        let check = check_secret(&up, addr.ip(), true, "right", "wrong").await;
+        assert_eq!(check.unwrap(), SecretCheck::Enforced);
     }
 
     #[test]

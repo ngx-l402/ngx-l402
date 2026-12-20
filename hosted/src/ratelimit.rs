@@ -17,8 +17,9 @@ pub fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Counts every client together, for service-wide limits.
-pub const EVERYONE: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+/// Counts every client together, for service-wide limits. Never a client's own
+/// key: those end in 64 zero bits.
+pub const EVERYONE: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
 pub struct Limiter {
     hits: Mutex<HashMap<(IpAddr, &'static str), VecDeque<Instant>>>,
@@ -65,6 +66,7 @@ mod tests {
         assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
         assert_ne!(key("1.1.1.1"), key("1.1.1.2"));
         assert_eq!(key("::ffff:1.1.1.1"), key("1.1.1.1"));
+        assert_ne!(key("::1"), EVERYONE);
     }
 
     #[test]

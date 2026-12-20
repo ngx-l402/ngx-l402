@@ -111,15 +111,22 @@ fn redirects(api: &ApiRecord, up: &Upstream) -> String {
     let mut out = String::new();
     if api.kind == Kind::Http {
         let _ = writeln!(out, "    proxy_redirect             {} {public};", up.url());
-        // `Location: /v1/items` without a host.
-        let _ = writeln!(out, "    proxy_redirect             {} {public};", up.path);
+        // `Location: /v1/items` without a host. `//host/items` does name one.
+        let _ = if up.path == "/" {
+            writeln!(
+                out,
+                "    proxy_redirect             ~^/(?!/)(.*)$ {public}$1;"
+            )
+        } else {
+            writeln!(out, "    proxy_redirect             {} {public};", up.path)
+        };
     }
     if !up.is_ip_literal() {
         // Anything else on the same host: send it to the API's root.
         let host_re = up.host.replace('.', "\\.");
         let _ = writeln!(
             out,
-            "    proxy_redirect             ~*^https?://{host_re}(:[0-9]+)?/ /{}/;",
+            "    proxy_redirect             ~*^(https?:)?//{host_re}(:[0-9]+)?/ /{}/;",
             api.slug
         );
     }
@@ -555,9 +562,16 @@ mod tests {
         let out = render(&api(Status::Active), &cfg()).unwrap();
         assert!(out.contains("proxy_redirect             https://api.example.com/v1/ /abcd2345/;"));
         assert!(out.contains(
-            "proxy_redirect             ~*^https?://api\\.example\\.com(:[0-9]+)?/ /abcd2345/;"
+            "proxy_redirect             ~*^(https?:)?//api\\.example\\.com(:[0-9]+)?/ /abcd2345/;"
         ));
         assert!(out.contains("proxy_redirect             /v1/ /abcd2345/;"));
+
+        // `/` would match `//cdn.example.net/item` too, which is another host.
+        let mut root = api(Status::Active);
+        root.upstream_url = "https://api.example.com/".into();
+        let out = render(&root, &cfg()).unwrap();
+        assert!(out.contains("proxy_redirect             ~^/(?!/)(.*)$ /abcd2345/$1;"));
+        assert!(!out.contains("proxy_redirect             / "));
     }
 
     #[test]

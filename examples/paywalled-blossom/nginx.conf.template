@@ -21,7 +21,13 @@ http {
     resolver 127.0.0.11 ipv6=off valid=30s;
 
     # Caps how much egress one paid realm token can drain (see the blob location).
-    limit_conn_zone $binary_remote_addr zone=blobconn:10m;
+    # HEAD carries no body, and publishers check many blobs at once, so it gets
+    # the empty key, which limit_conn doesn't count.
+    map $request_method $blob_conn_key {
+        HEAD    "";
+        default $binary_remote_addr;
+    }
+    limit_conn_zone $blob_conn_key zone=blobconn:10m;
 
     # TLS + L402 paywall + proxy to Blossom. ${DOMAIN} is filled in at startup
     # (envsubst); certs come from the certbot service.

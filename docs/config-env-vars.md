@@ -305,6 +305,7 @@ These are set inside `location {}` blocks in `nginx.conf` (not environment varia
 | `l402_info_endpoint` | no arguments | — | Serve a JSON runtime-introspection document (active backend, Redis/Cashu status, post-merge per-location config) from this location — restrict access yourself, see [info.md](info.md) |
 | `l402_log_format` | `json` or `text` | `text` | Emit one structured JSON line per L402 access event (verify, challenge, challenge error, rate-limited) — see [logging.md](logging.md) |
 | `l402_payment_html` | boolean¹ | `on` | Serve the browser payment page with a `402`. Turn it `off` for API and agent routes to return the challenge headers with an empty body |
+| `l402_x_lightning` | `on` or `off` | `off` | Also offer the `402`'s invoice in a BUD-07 `X-Lightning` header, and take its preimage back there; needs `REDIS_URL` — see [lightning.md](lightning.md#bud-07-x-lightning) |
 
 > ¹ **Boolean directives** accept: `on` / `off` / `true` / `false` / `1` / `0` / `yes` / `no` (case-insensitive).
 

@@ -1495,6 +1495,10 @@ pub struct ModuleConfig {
     // `l402_mcp_legacy on;`: also serve clients older than the mirrored
     // headers, by reading the method and the tool from the request body.
     mcp_legacy: Option<bool>,
+    // `l402_x_lightning on;`: also offer each 402's invoice in BUD-07's
+    // `X-Lightning` header, and take the preimage back in it. Tri-state like
+    // `enable`.
+    x_lightning: Option<bool>,
 }
 
 impl ModuleConfig {
@@ -1517,7 +1521,7 @@ const MCP_TOOL_CAVEAT: &str = "McpTool";
 /// `tools/call summarize` can't open `prompts/get summarize`.
 const MCP_METHOD_CAVEAT: &str = "McpMethod";
 
-pub static mut NGX_HTTP_L402_COMMANDS: [ngx_command_t; 26] = [
+pub static mut NGX_HTTP_L402_COMMANDS: [ngx_command_t; 27] = [
     ngx_command_t {
         name: ngx_string!("l402"),
         type_: (NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
@@ -1722,6 +1726,14 @@ pub static mut NGX_HTTP_L402_COMMANDS: [ngx_command_t; 26] = [
         offset: 0,
         post: std::ptr::null_mut(),
     },
+    ngx_command_t {
+        name: ngx_string!("l402_x_lightning"),
+        type_: (NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
+        set: Some(ngx_http_l402_x_lightning_set),
+        conf: NGX_HTTP_LOC_CONF_OFFSET,
+        offset: 0,
+        post: std::ptr::null_mut(),
+    },
     ngx_command_t::empty(),
 ];
 
@@ -1883,6 +1895,9 @@ impl Merge for ModuleConfig {
         if self.mcp_legacy.is_none() {
             self.mcp_legacy = prev.mcp_legacy;
         }
+        if self.x_lightning.is_none() {
+            self.x_lightning = prev.x_lightning;
+        }
         // `l402_mcp on` only changes how a paywalled location prices requests.
         // Without `l402 on` it would leave the endpoint free while reading as
         // charged, so refuse it.
@@ -1919,6 +1934,20 @@ impl Merge for ModuleConfig {
                 "ngx_l402: l402_realm requires l402_indefinite_access on. Without it the \
                  realm token is accepted once and every later request in the realm is \
                  rejected as a replay."
+            );
+            return Err(MergeConfigError::NoValue);
+        }
+        // An `X-Lightning` proof is the bare preimage; what it paid for is in
+        // the macaroon kept in Redis since its invoice was issued. Without
+        // Redis no 402 could offer the header, and the directive would quietly
+        // do nothing.
+        if self.enable.unwrap_or(false)
+            && self.x_lightning.unwrap_or(false)
+            && !std::env::var("REDIS_URL").is_ok_and(|url| !url.trim().is_empty())
+        {
+            eprintln!(
+                "ngx_l402: l402_x_lightning on needs REDIS_URL, where each invoice's \
+                 macaroon waits for the preimage that comes back in X-Lightning."
             );
             return Err(MergeConfigError::NoValue);
         }
@@ -2476,7 +2505,8 @@ fn mcp_payment_required_body(
     }
 }
 
-/// Read the NUT-24 `X-Cashu` request header, if the client sent one.
+/// Read a payment header such as NUT-24's `X-Cashu` or BUD-07's `X-Lightning`,
+/// if the client sent one.
 ///
 /// Nginx only breaks out well-known headers as struct fields, so a custom one
 /// has to be found by walking `headers_in`.
@@ -2484,16 +2514,87 @@ fn mcp_payment_required_body(
 /// # Safety
 /// `request` must be a valid, non-null request pointer for the duration of the
 /// call, as guaranteed by Nginx for access-phase handlers.
-unsafe fn cashu_token_header(request: *mut ngx_http_request_t) -> Option<String> {
+unsafe fn payment_header(request: *mut ngx_http_request_t, name: &str) -> Option<String> {
     let req = unsafe { Request::from_ngx_http_request(request) };
-    req.headers_in_iterator().find_map(|(name, value)| {
-        name.to_str()
+    req.headers_in_iterator().find_map(|(header, value)| {
+        header
+            .to_str()
             .ok()
-            .filter(|n| n.eq_ignore_ascii_case("x-cashu"))
+            .filter(|n| n.eq_ignore_ascii_case(name))
             .and_then(|_| value.to_str().ok())
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     })
+}
+
+/// A refused `X-Lightning` proof: the status to answer with and, for a 400,
+/// its `X-Reason`.
+type XLightningRefusal = (isize, Option<&'static str>);
+
+/// Turn a BUD-07 `X-Lightning` proof into the L402 credential it stands for:
+/// the macaroon stored when its invoice was issued, with its preimage.
+fn redeem_x_lightning(proof: &str) -> Result<(String, [u8; 32]), XLightningRefusal> {
+    let preimage = ngx_l402_core::parse_preimage(proof).ok_or((400, Some("invalid preimage")))?;
+    // `l402_x_lightning` needs REDIS_URL, so a missing pool is an outage: ours,
+    // not the payer's, and the payment stays good for a retry.
+    let unavailable = |e: String| {
+        error!("❌ Redis unavailable for an X-Lightning proof: {}", e);
+        (503, None)
+    };
+    let pool = redis_pool().ok_or_else(|| unavailable("no pool".to_string()))?;
+    let mut conn = pool.get().map_err(|e| unavailable(e.to_string()))?;
+    match conn.get::<_, Option<String>>(ngx_l402_core::macaroon_record_key_for(&preimage)) {
+        Ok(Some(macaroon)) => Ok((
+            format!("L402 {}:{}", macaroon, hex::encode(preimage)),
+            preimage,
+        )),
+        Ok(None) => Err((400, Some("unknown or expired invoice"))),
+        Err(e) => Err(unavailable(e.to_string())),
+    }
+}
+
+/// Offer a 402's invoice in BUD-07's `X-Lightning` header too, once its
+/// macaroon is stored for the preimage to redeem. If it can't be stored the
+/// header is left out: the invoice is still payable as L402, and no client is
+/// sent a proof that can't be redeemed.
+///
+/// # Safety
+/// `request` must be the valid request pointer nginx passed to the handler.
+unsafe fn offer_x_lightning(
+    request: *mut ngx_http_request_t,
+    challenge: &str,
+    macaroon_timeout: i64,
+) {
+    // The offer is optional, so during a Redis outage it gives up quickly
+    // rather than hold the worker for r2d2's full connection wait on top of
+    // the one this 402's price lookup already spent.
+    const OFFER_REDIS_WAIT: Duration = Duration::from_secs(1);
+    let Some((macaroon, invoice)) = ngx_l402_core::parse_l402_header_value(challenge) else {
+        return;
+    };
+    let stored = extract_payment_hash_from_auth_str(&macaroon).and_then(|payment_hash| {
+        let pool = redis_pool().ok_or("Redis unavailable")?;
+        let mut conn = pool
+            .get_timeout(OFFER_REDIS_WAIT)
+            .map_err(|e| e.to_string())?;
+        conn.set_ex::<_, _, ()>(
+            ngx_l402_core::macaroon_record_key(&payment_hash),
+            macaroon.as_str(),
+            ngx_l402_core::macaroon_record_ttl(macaroon_timeout, get_preimage_ttl()),
+        )
+        .map_err(|e| e.to_string())
+    });
+    match stored {
+        Ok(()) => {
+            // SAFETY: guaranteed by the caller.
+            let req = unsafe { Request::from_ngx_http_request(request) };
+            req.add_header_out("X-Lightning", &invoice);
+        }
+        Err(e) => error!(
+            "❌ X-Lightning not offered; its macaroon was not stored: {}",
+            e
+        ),
+    }
 }
 
 /// # Safety
@@ -2534,6 +2635,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         amount_msat_per_mib,
         size_url,
         content_length,
+        x_lightning,
     ) = unsafe {
         // NOTE: `authorization` can be null — not every request carries the header.
         let authorization = if !r.headers_in.authorization.is_null() {
@@ -2556,7 +2658,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         // auth, is for the upstream and must not hide the token.
         let auth_header = match authorization {
             Some(auth) if ngx_l402_core::is_payment_scheme(&auth) => Some(auth),
-            other => cashu_token_header(request)
+            other => payment_header(request, "x-cashu")
                 .map(|token| format!("Cashu {}", token))
                 .or(other),
         };
@@ -2620,6 +2722,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
             .as_deref()
             .map(|base| ngx_l402_core::size_url(base, r.uri.as_bytes()));
         let content_length = r.headers_in.content_length_n;
+        let x_lightning = conf.x_lightning.unwrap_or(false);
 
         (
             auth_header,
@@ -2642,6 +2745,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
             amount_msat_per_mib,
             size_url,
             content_length,
+            x_lightning,
         )
     };
 
@@ -2922,6 +3026,31 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         }
     };
 
+    // BUD-07: a client whose Authorization belongs to the upstream, such as a
+    // Blossom upload's BUD-02 auth, pays the 402's invoice and proves it with
+    // the bare preimage in `X-Lightning`. The macaroon stored with that invoice
+    // says what was paid for, so the proof is checked as the L402 credential
+    // `<macaroon>:<preimage>`, and refused as BUD-07 asks: 400 with `X-Reason`.
+    let mut auth_header = auth_header;
+    let mut x_lightning_preimage = None;
+    let mut x_lightning_refusal = None;
+    if x_lightning
+        && !auth_header
+            .as_deref()
+            .is_some_and(ngx_l402_core::is_payment_scheme)
+    {
+        // SAFETY: `request` is the valid pointer nginx passed to this handler.
+        if let Some(proof) = unsafe { payment_header(request, "x-lightning") } {
+            match redeem_x_lightning(&proof) {
+                Ok((credential, preimage)) => {
+                    auth_header = Some(credential);
+                    x_lightning_preimage = Some(preimage);
+                }
+                Err(refusal) => x_lightning_refusal = Some(refusal),
+            }
+        }
+    }
+
     // Fetch dynamic config (price + lnurl) from Redis only when it can affect the
     // outcome: the Cashu auth path needs the per-path amount + lnurl for verification,
     // and every path that ends in a 402 challenge needs them to quote the price. An
@@ -2931,12 +3060,15 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     // Except where one token meets more than one price: a realm, or a price by
     // size. There the token records what it paid and is checked against this
     // request's price, so the price comes first.
+    //
+    // A refused X-Lightning proof ends in a 400 or 503, which quotes no price.
     let amount_bound = realm.is_some() || amount_msat_per_mib.is_some();
-    let needs_dynamic_config = amount_bound
-        || match auth_header.as_deref() {
-            Some(s) => !ngx_l402_core::is_l402_scheme(s),
-            None => true,
-        };
+    let needs_dynamic_config = x_lightning_refusal.is_none()
+        && (amount_bound
+            || match auth_header.as_deref() {
+                Some(s) => !ngx_l402_core::is_l402_scheme(s),
+                None => true,
+            });
 
     let resolve_price = || -> (i64, Option<String>, &'static str) {
         let redis_start = Instant::now();
@@ -3007,25 +3139,42 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     }
 
     metrics::inc(metrics::Metric::RequestsTotal);
-    let auth_present = auth_header.is_some();
+    let auth_present = auth_header.is_some() || x_lightning_refusal.is_some();
     let auth_start = Instant::now();
-    let result = l402_access_handler(
-        auth_header,
-        uri,
-        method,
-        final_amount,
-        &binding,
-        final_lnurl_addr.clone(),
-        auto_detect_payment,
-        indefinite_access,
-        macaroon_timeout,
-        amount_bound.then_some(amount_msat),
-    );
+    let result = match x_lightning_refusal {
+        Some((status, _)) => status,
+        None => l402_access_handler(
+            auth_header,
+            uri,
+            method,
+            final_amount,
+            &binding,
+            final_lnurl_addr.clone(),
+            auto_detect_payment,
+            indefinite_access,
+            macaroon_timeout,
+            amount_bound.then_some(amount_msat),
+        ),
+    };
     // The replacement challenge must quote what a fresh one would: the Redis
     // tool or path price and the Redis LNURL, not the static fallback.
     if !needs_dynamic_config && result == 402 {
         (final_amount, final_lnurl_addr, price_source) = resolve_price();
     }
+    // An X-Lightning proof the L402 check turned down was either spent already
+    // or bought for another request; the client is told which.
+    let x_reason = match (x_lightning_refusal, x_lightning_preimage) {
+        (Some((_, reason)), _) => reason,
+        (None, Some(preimage)) if result == 401 => {
+            Some(if !indefinite_access && is_preimage_used(&preimage) {
+                "payment already used"
+            } else {
+                "payment not valid for this request"
+            })
+        }
+        _ => None,
+    };
+    let result = if x_reason.is_some() { 400 } else { result };
     let auth_duration = auth_start.elapsed();
 
     if perf_log_enabled() {
@@ -3122,6 +3271,19 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         unsafe {
             let req = Request::from_ngx_http_request(request);
             req.add_header_out("WWW-Authenticate", "L402");
+        }
+    }
+    if let Some(reason) = x_reason {
+        ngx_log_error!(
+            NGX_LOG_INFO,
+            log_ref,
+            "L402 X-Lightning proof refused: {}",
+            reason
+        );
+        // SAFETY: as above.
+        unsafe {
+            let req = Request::from_ngx_http_request(request);
+            req.add_header_out("X-Reason", reason);
         }
     }
 
@@ -3307,6 +3469,13 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                     );
                     let req = Request::from_ngx_http_request(request);
                     req.add_header_out("WWW-Authenticate", &header_value);
+                }
+                // BUD-07 clients pay the same invoice from `X-Lightning`. Not
+                // on a HEAD 402: its macaroon is bound to HEAD, so the preimage
+                // would be refused on the GET or PUT a client sends it with.
+                if x_lightning && method != NGX_HTTP_HEAD {
+                    // SAFETY: `request` is the valid pointer nginx passed to this handler.
+                    unsafe { offer_x_lightning(request, &header_value, macaroon_timeout) };
                 }
 
                 // Render and send the HTML payment page for browser clients.
@@ -5348,6 +5517,38 @@ pub unsafe extern "C" fn ngx_http_l402_mcp_legacy_set(
             return conf_error(
                 cf,
                 &format!("l402_mcp_legacy: expected 'on' or 'off', got '{val}'"),
+            );
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// `l402_x_lightning on|off;` — also offer each 402's invoice in BUD-07's
+/// `X-Lightning` header, and take the preimage back in it. Needs `REDIS_URL`
+/// (checked at merge).
+///
+/// # Safety
+/// `cf` and `conf` are the valid, non-null pointers Nginx passes to
+/// directive-parsing callbacks; `conf` points to this location's `ModuleConfig`.
+pub unsafe extern "C" fn ngx_http_l402_x_lightning_set(
+    cf: *mut ngx_conf_t,
+    _cmd: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: as in `ngx_http_l402_mcp_set`; NGX_CONF_TAKE1 ensures exactly one
+    // argument is present.
+    unsafe {
+        let conf = &mut *(conf as *mut ModuleConfig);
+        let args = (*(*cf).args).elts as *mut ngx_str_t;
+        let val = (*args.add(1)).to_str().unwrap_or_default();
+        if val.eq_ignore_ascii_case("on") {
+            conf.x_lightning = Some(true);
+        } else if val.eq_ignore_ascii_case("off") {
+            conf.x_lightning = Some(false);
+        } else {
+            return conf_error(
+                cf,
+                &format!("l402_x_lightning: expected 'on' or 'off', got '{val}'"),
             );
         }
     }

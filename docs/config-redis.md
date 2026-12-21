@@ -102,6 +102,7 @@ The rate limit only applies to unauthenticated requests (those that would result
 | `l402:preimage:<sha256>` | Spent Lightning preimage | See [Replay Attack Prevention](#replay-attack-prevention) |
 | `l402:cashu_token:<sha256>` | Spent Cashu token: a hash of the token, or in P2PK mode of its proofs, so a re-encoded token still matches | `L402_CASHU_TOKEN_TTL_SECONDS` |
 | `l402:settled:<payment hash>` | Settled preimage cached by auto-detect | `L402_PREIMAGE_TTL_SECONDS` |
+| `l402:macaroon:<payment hash>` | Macaroon of an invoice offered in `X-Lightning`, for its preimage to redeem | `l402_macaroon_timeout`, or `L402_PREIMAGE_TTL_SECONDS` when that is `0` |
 | `l402:invoice_rate:<sha256>` | Invoice rate-limit counter for a client and route | The rate-limit window |
 | `cashu:proof_lnurl:<sha256>` | Which tenant a Cashu proof belongs to | Until the proof is spent — see [Multi-Tenant](./config-multi-tenant.md) |
 

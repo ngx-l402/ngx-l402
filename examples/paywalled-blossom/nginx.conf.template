@@ -92,9 +92,10 @@ http {
         }
 
         # --- Paywalled: uploads (PUT /upload and /mirror). ---
-        # A payment gates storing a blob. With Cashu enabled the 402 also carries
-        # X-Cashu, so a client can pay uploads in ecash (payblob does) — the token
-        # rides X-Cashu and doesn't collide with a BUD-02 upload auth. Single-use:
+        # A payment gates storing a blob. A BUD-02 upload auth takes the
+        # Authorization header, so the payment rides a BUD-07 header beside it:
+        # X-Lightning (pay the 402's invoice, send back its preimage) or, with
+        # Cashu enabled, X-Cashu (payblob pays uploads in ecash). Single-use:
         # one payment stores one blob. /mirror also stores a blob, so gate it too,
         # else it's a free way around the gate.
         #
@@ -111,6 +112,7 @@ http {
             l402_amount_msat_per_mib 100;      # by Content-Length
             l402_macaroon_timeout    0;        # single-use: one pay = one upload
             l402_exempt_methods      HEAD;     # BUD-06 preflight is free (see above)
+            l402_x_lightning         on;       # BUD-07 payment beside BUD-02 auth
             proxy_pass http://$blossom_backend;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -123,6 +125,7 @@ http {
             l402_amount_msat_default 5120000;
             l402_macaroon_timeout    0;
             l402_exempt_methods      HEAD;
+            l402_x_lightning         on;
             proxy_pass http://$blossom_backend;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

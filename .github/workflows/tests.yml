@@ -2357,6 +2357,13 @@ jobs:
           CASHU_WHITELISTED_MINTS: http://cashu-mint:3338
           CASHU_WALLET_MNEMONIC: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
+      - name: Run Integration Tests - BUD-07 X-Lightning
+        run: |
+          # Recreating nginx-lnd puts /root back to 700, which hides the LND
+          # cert and macaroon from the second nginx's workers.
+          docker exec nginx-lnd chmod 755 /root
+          bash .github/scripts/test-x-lightning.sh nginx-lnd lndnode
+
       - name: Run Integration test - Redis configured but down fails closed
         run: |
           source .github/scripts/ci-wait.sh

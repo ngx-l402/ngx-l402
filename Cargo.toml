@@ -39,6 +39,7 @@ lightning = "0.2.2"
 openssl-probe = "0.1.5"
 libc = "0.2.189"
 openssl = "0.10.80"
+reqwest = "0.12.7"
 
 [features]
 default = []

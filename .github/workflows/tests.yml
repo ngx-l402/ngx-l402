@@ -2117,6 +2117,11 @@ jobs:
           docker exec nginx-lnd chmod 755 /root
           bash .github/scripts/test-mcp.sh nginx-lnd lndnode
 
+      - name: Run Integration Tests - Byte pricing
+        run: |
+          docker exec nginx-lnd chmod 755 /root
+          bash .github/scripts/test-byte-pricing.sh nginx-lnd lndnode
+
       - name: Run Integration test - Cashu P2PK mode
         env:
           CASHU_WALLET_MNEMONIC: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"

@@ -84,8 +84,10 @@ which payment backends are accepted — without any out-of-band integration.
 | `payment_methods[].p2pk_supported` | env var `CASHU_P2PK_MODE` | `true` when NUT-24 P2PK Cashu is enabled; omitted otherwise. |
 | `payment_methods[].challenge_header` | constant `X-Cashu` | The header a `402` carries the Cashu payment request in (NUT-24). |
 | `routes[].path` | `location` directive | URL path served by this route. |
-| `routes[].price.amount_msat` | `l402_amount_msat_default` | Base price after `merge_loc_conf`. |
-| `routes[].caveats_required` | derived | Caveats that bind the macaroon to the request: `RequestPath = <path>` (or `Realm = <name>` with `l402_realm`) and `RequestMethod = <METHOD>`, filled in with the request's method. With `l402_macaroon_timeout` set, the macaroon also carries `ExpiresAt`, given here as `macaroon_timeout_secs`. |
+| `routes[].price.type` | derived | `static`, or `per_mib` with `l402_amount_msat_per_mib`. |
+| `routes[].price.amount_msat` | `l402_amount_msat_default` | Base price after `merge_loc_conf`. For `per_mib`, the least a request costs. |
+| `routes[].price.amount_msat_per_mib` | `l402_amount_msat_per_mib` | `per_mib` only: the price of each MiB, rounded up. See [Pricing by size](config-env-vars.md#pricing-by-size). |
+| `routes[].caveats_required` | derived | Caveats that bind the macaroon to the request: `RequestPath = <path>` (or `Realm = <name>` with `l402_realm`) and `RequestMethod = <METHOD>`, filled in with the request's method. A realm or `per_mib` route adds `AmountMsat = <MSAT>`, the price the token was bought at. With `l402_macaroon_timeout` set, the macaroon also carries `ExpiresAt`, given here as `macaroon_timeout_secs`. |
 | `routes[].macaroon_timeout_secs` | `l402_macaroon_timeout` | Omitted when `0` (no expiry). |
 | `routes[].lnurl_addr` | `l402_lnurl_addr` | Per-route LNURL override for multi-tenant deployments. |
 | `routes[].rate_limit` | `l402_invoice_rate_limit` | Server-side invoice rate limit applied before challenge issuance. |

@@ -99,6 +99,9 @@ pub struct McpSnapshot {
 pub struct RouteSnapshot {
     pub path: String,
     pub price_msat: i64,
+    /// `l402_amount_msat_per_mib`, when the price grows with size;
+    /// `price_msat` is then the least it costs.
+    pub price_msat_per_mib: Option<i64>,
     pub macaroon_timeout: i64,
     pub lnurl_addr: Option<String>,
     /// `l402_realm` name, when the route is realm-scoped. Decides whether the
@@ -188,11 +191,19 @@ fn route_block(r: &RouteSnapshot) -> Value {
     let mut block = serde_json::Map::new();
     block.insert("path".to_string(), json!(r.path));
 
-    // Price: only emit `static` for now. Dynamic pricing (Redis-backed)
-    // is per-key, not knowable at manifest-render time without a redis
-    // round-trip per route — out of scope for v1 of the manifest.
+    // Price: `static`, or `per_mib` when it grows with size. Dynamic pricing
+    // (Redis-backed) is per-key, not knowable at manifest-render time without
+    // a redis round-trip per route — out of scope for v1 of the manifest.
     let mut price = serde_json::Map::new();
-    price.insert("type".to_string(), json!("static"));
+    match r.price_msat_per_mib {
+        Some(rate) => {
+            price.insert("type".to_string(), json!("per_mib"));
+            price.insert("amount_msat_per_mib".to_string(), json!(rate));
+        }
+        None => {
+            price.insert("type".to_string(), json!("static"));
+        }
+    }
     price.insert("amount_msat".to_string(), json!(r.price_msat));
     block.insert("price".to_string(), Value::Object(price));
 
@@ -204,6 +215,10 @@ fn route_block(r: &RouteSnapshot) -> Value {
         None => format!("RequestPath = {}", r.path),
     };
     let mut caveats = vec![scope, "RequestMethod = <METHOD>".to_string()];
+    // Where one token can meet more than one price, it records what it paid.
+    if r.realm.is_some() || r.price_msat_per_mib.is_some() {
+        caveats.push("AmountMsat = <MSAT>".to_string());
+    }
     if r.mcp.is_some() {
         // A token for an MCP call also names what it was bought for.
         caveats.push("McpTool = <NAME>".to_string());

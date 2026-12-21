@@ -2447,6 +2447,7 @@ dependencies = [
  "openssl-probe 0.1.6",
  "r2d2",
  "redis",
+ "reqwest",
  "serde_json",
  "sha2",
  "tokio",

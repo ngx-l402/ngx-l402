@@ -101,7 +101,7 @@ Fields:
 |---|---|
 | `route` | Normalised request path used for pricing lookups. |
 | `price_msat` | Effective price in millisatoshis. |
-| `price_source` | `static` (from `nginx.conf`) or `dynamic` (from Redis). |
+| `price_source` | `static` (from `nginx.conf`), `dynamic` (from Redis), or `size` (from `l402_amount_msat_per_mib`). |
 | `backend` | LN backend type snapshot: `LND`, `LNURL`, `NWC`, `CLN`, `BOLT12`, `ECLAIR`. |
 | `client_ip` | The connection's source address. Proxy headers are not trusted; configure nginx's realip module to substitute the real client address. |
 | `auth_state` | `missing`, `valid`, or `invalid`. |

@@ -22,3 +22,4 @@ storage:
 
 upload:
   requireAuth: false         # no BUD-02 auth event required — payment replaces it
+  maxSize: 53687091200       # bytes (50 GiB); /mirror's price in nginx.conf.template assumes it

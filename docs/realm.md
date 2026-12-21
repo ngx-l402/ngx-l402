@@ -96,19 +96,18 @@ All three are enforced by **exact match**, and the verifier explicitly rejects
 these predicates rather than letting them fall through — a token minted for one
 realm, path, or method can never validate against another.
 
+A realm token also carries `AmountMsat = <price>`, the price it was bought at.
+It opens a path only if that path costs no more; a dearer one answers `402`
+with a challenge for its own price.
+
 ---
 
 ## The name is the whole boundary
 
-Two things follow from the realm being a flat, name-keyed protection space:
-
-- **A realm is not bound to a price.** If two locations share a name but set
-  different `l402_amount_msat_default`, a token bought at the cheaper one opens
-  the dearer one — the caveat records only the name. Give differently-priced
-  content **different realm names**.
-- **Anything naming the realm is reachable with one payment.** Prefer specific
-  names (`library-2026`) over generic ones (`api`), so a realm added later
-  cannot accidentally join an existing protection space.
+The realm is a flat, name-keyed protection space: anything naming it is
+reachable with one payment, up to the price paid. Prefer specific names
+(`library-2026`) over generic ones (`api`), so a realm added later cannot
+accidentally join an existing protection space.
 
 ---
 

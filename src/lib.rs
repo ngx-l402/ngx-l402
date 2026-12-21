@@ -1430,6 +1430,11 @@ pub struct ModuleConfig {
     // Empty = every method is paywalled.
     exempt_methods: Vec<String>,
     amount_msat: i64,
+    // `l402_amount_msat_per_mib`: price by size, never below `amount_msat`.
+    // The size is the request body's, or with `size_from` the upstream's.
+    amount_msat_per_mib: Option<i64>,
+    // `l402_size_from`: the base URL asked `HEAD <url><path>` for a size.
+    size_from: Option<String>,
     macaroon_timeout: i64,
     // Opt-in location-scoped ("realm") caveat. When set via `l402_realm "name"`,
     // the minted macaroon binds to `Realm = name` + the HTTP method instead of
@@ -1512,7 +1517,7 @@ const MCP_TOOL_CAVEAT: &str = "McpTool";
 /// `tools/call summarize` can't open `prompts/get summarize`.
 const MCP_METHOD_CAVEAT: &str = "McpMethod";
 
-pub static mut NGX_HTTP_L402_COMMANDS: [ngx_command_t; 24] = [
+pub static mut NGX_HTTP_L402_COMMANDS: [ngx_command_t; 26] = [
     ngx_command_t {
         name: ngx_string!("l402"),
         type_: (NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
@@ -1525,6 +1530,22 @@ pub static mut NGX_HTTP_L402_COMMANDS: [ngx_command_t; 24] = [
         name: ngx_string!("l402_amount_msat_default"),
         type_: (NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
         set: Some(ngx_http_l402_amount_set),
+        conf: NGX_HTTP_LOC_CONF_OFFSET,
+        offset: 0,
+        post: std::ptr::null_mut(),
+    },
+    ngx_command_t {
+        name: ngx_string!("l402_amount_msat_per_mib"),
+        type_: (NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
+        set: Some(ngx_http_l402_per_mib_set),
+        conf: NGX_HTTP_LOC_CONF_OFFSET,
+        offset: 0,
+        post: std::ptr::null_mut(),
+    },
+    ngx_command_t {
+        name: ngx_string!("l402_size_from"),
+        type_: (NGX_HTTP_LOC_CONF | NGX_CONF_TAKE1) as ngx_uint_t,
+        set: Some(ngx_http_l402_size_from_set),
         conf: NGX_HTTP_LOC_CONF_OFFSET,
         offset: 0,
         post: std::ptr::null_mut(),
@@ -1770,6 +1791,19 @@ impl Merge for ModuleConfig {
         if prev.macaroon_timeout > 0 && self.macaroon_timeout == 0 {
             self.macaroon_timeout = prev.macaroon_timeout;
         }
+        if self.amount_msat_per_mib.is_none() {
+            self.amount_msat_per_mib = prev.amount_msat_per_mib;
+        }
+        if self.size_from.is_none() {
+            self.size_from = prev.size_from.clone();
+        }
+        // A size is only read to price by it, so alone it would change nothing.
+        if self.size_from.is_some() && self.amount_msat_per_mib.is_none() {
+            eprintln!(
+                "ngx_l402: l402_size_from needs l402_amount_msat_per_mib, set here or inherited."
+            );
+            return Err(MergeConfigError::NoValue);
+        }
         // The payout destination is one setting with two spellings. A location
         // that names either one replaces the parent's destination entirely;
         // one that names neither inherits both.
@@ -1981,6 +2015,86 @@ fn request_binding(
     match realm {
         Some(name) => RequestBinding::realm(name, request_method),
         None => RequestBinding::path(request_path, request_method),
+    }
+}
+
+/// Whether `mac` was bought for at least `price_msat`. Only checked where
+/// `unbound_msat` is set; see [`ngx_l402_core::token_covers`].
+fn token_pays(mac: &macaroon::Macaroon, price_msat: i64, unbound_msat: Option<i64>) -> bool {
+    let Some(unbound_msat) = unbound_msat else {
+        return true;
+    };
+    let predicates = mac
+        .first_party_caveats()
+        .into_iter()
+        .filter_map(|c| match c {
+            macaroon::Caveat::FirstParty(fp) => Some(fp.predicate().0),
+            macaroon::Caveat::ThirdParty(_) => None,
+        });
+    ngx_l402_core::token_covers(predicates, price_msat, unbound_msat)
+}
+
+/// How long `l402_size_from` may take to answer.
+const SIZE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// This worker's client for `l402_size_from`, built on first use, so it only
+/// ever holds this worker's connections.
+static SIZE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// The bytes a size-priced request is charged for: the size `l402_size_from`
+/// gives for its path at `size_url`, else its body's `Content-Length`. An
+/// `Err` is the status to answer with.
+fn request_bytes(size_url: Option<&str>, content_length: i64) -> Result<u64, isize> {
+    let Some(url) = size_url else {
+        // A body of undeclared length could be any size.
+        return u64::try_from(content_length).map_err(|_| 411);
+    };
+    let client = match SIZE_CLIENT.get() {
+        Some(client) => client,
+        None => {
+            // A redirect would price another resource than the one served.
+            let built = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(SIZE_TIMEOUT)
+                .build();
+            match built {
+                Ok(client) => SIZE_CLIENT.get_or_init(|| client),
+                Err(e) => {
+                    error!("❌ l402_size_from: can't build an HTTP client: {}", e);
+                    return Err(503);
+                }
+            }
+        }
+    };
+    let rt = get_handler_runtime();
+    // A panic must not unwind across the FFI boundary.
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let resp = client.head(url).send().await?;
+            // Not `content_length()`: for a HEAD it reports the empty body.
+            let length = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            Ok::<_, reqwest::Error>((resp.status().as_u16(), length))
+        })
+    }));
+    match answer {
+        Ok(Ok((status, length))) => ngx_l402_core::size_from_head(status, length.as_deref())
+            .map_err(|e| {
+                error!("❌ l402_size_from: HEAD {} {}", url, e);
+                503
+            }),
+        Ok(Err(e)) => {
+            error!("❌ l402_size_from: HEAD {} failed: {}", url, e);
+            Err(503)
+        }
+        Err(_) => {
+            error!("❌ Panic in l402_size_from lookup; returning 503");
+            Err(503)
+        }
     }
 }
 
@@ -2417,6 +2531,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         mcp_tools,
         mcp_upstream_validates,
         mcp_legacy,
+        amount_msat_per_mib,
+        size_url,
+        content_length,
     ) = unsafe {
         // NOTE: `authorization` can be null — not every request carries the header.
         let auth_header = if !r.headers_in.authorization.is_null() {
@@ -2489,6 +2606,12 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         let mcp_tools = conf.mcp_tools.clone();
         let mcp_upstream_validates = conf.mcp_upstream_validates.unwrap_or(false);
         let mcp_legacy = conf.mcp_legacy.unwrap_or(false);
+        let amount_msat_per_mib = conf.amount_msat_per_mib;
+        let size_url = conf
+            .size_from
+            .as_deref()
+            .map(|base| ngx_l402_core::size_url(base, r.uri.as_bytes()));
+        let content_length = r.headers_in.content_length_n;
 
         (
             auth_header,
@@ -2508,6 +2631,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
             mcp_tools,
             mcp_upstream_validates,
             mcp_legacy,
+            amount_msat_per_mib,
+            size_url,
+            content_length,
         )
     };
 
@@ -2778,7 +2904,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         },
         _ => binding,
     };
-    let caveats = binding.to_caveats();
+    let mut caveats = binding.to_caveats();
 
     let module = match MODULE.get() {
         Some(m) => m,
@@ -2793,10 +2919,16 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     // and every path that ends in a 402 challenge needs them to quote the price. An
     // L402 macaroon is checked without either, so its Redis round-trip waits until
     // the check ends in a 402 (an auto-detect retry whose invoice is unpaid).
-    let needs_dynamic_config = match auth_header.as_deref() {
-        Some(s) => !ngx_l402_core::is_l402_scheme(s),
-        None => true,
-    };
+    //
+    // Except where one token meets more than one price: a realm, or a price by
+    // size. There the token records what it paid and is checked against this
+    // request's price, so the price comes first.
+    let amount_bound = realm.is_some() || amount_msat_per_mib.is_some();
+    let needs_dynamic_config = amount_bound
+        || match auth_header.as_deref() {
+            Some(s) => !ngx_l402_core::is_l402_scheme(s),
+            None => true,
+        };
 
     let resolve_price = || -> (i64, Option<String>, &'static str) {
         let redis_start = Instant::now();
@@ -2838,6 +2970,34 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         )
     };
 
+    // The price found so far is the floor.
+    if let Some(rate) = amount_msat_per_mib {
+        match request_bytes(size_url.as_deref(), content_length) {
+            Ok(bytes) => {
+                let priced = ngx_l402_core::size_price_msat(bytes, rate, final_amount);
+                if priced > final_amount {
+                    (final_amount, price_source) = (priced, "size");
+                }
+            }
+            Err(status) => {
+                ngx_log_error!(
+                    NGX_LOG_INFO,
+                    log_ref,
+                    "L402 request can't be priced by size; answering {}",
+                    status
+                );
+                // Shadow mode never blocks.
+                if dry_run {
+                    return NGX_DECLINED as isize;
+                }
+                return status;
+            }
+        }
+    }
+    if amount_bound {
+        caveats.push(ngx_l402_core::amount_caveat(final_amount));
+    }
+
     metrics::inc(metrics::Metric::RequestsTotal);
     let auth_present = auth_header.is_some();
     let auth_start = Instant::now();
@@ -2851,6 +3011,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         auto_detect_payment,
         indefinite_access,
         macaroon_timeout,
+        amount_bound.then_some(amount_msat),
     );
     // The replacement challenge must quote what a fresh one would: the Redis
     // tool or path price and the Redis LNURL, not the static fallback.
@@ -3053,8 +3214,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         // Pass lnurl_addr for per-location LNURL-based invoice generation
         let invoice_start = Instant::now();
         // Caveats for the 402 challenge come from the same binding, so the
-        // minted token matches what verification will expect (realm-aware).
-        let challenge_caveats = binding.to_caveats();
+        // minted token matches what verification will expect (realm-aware),
+        // plus the price paid where the token is checked against one.
+        let challenge_caveats = caveats;
         // Defense in depth: a panic from the LNURL library unwinding
         // through nginx's C stack is UB in a cdylib and crashes the worker.
         // 2.3.4 propagates errors instead of panicking, but the dependency
@@ -3262,6 +3424,9 @@ pub fn l402_access_handler(
     // Macaroon lifetime in seconds (0 = never expires). Sizes the preimage
     // replay marker so it always outlives the token it protects.
     macaroon_timeout: i64,
+    // Set where a token must have paid at least `amount_msat`: the price a
+    // token without an `AmountMsat` caveat is taken to have paid.
+    unbound_msat: Option<i64>,
 ) -> isize {
     // Reset so the wrapper never reads a stale method from a prior request.
     LAST_PAYMENT_METHOD.with(|m| m.set(None));
@@ -3406,6 +3571,11 @@ pub fn l402_access_handler(
                 let preimage = lightning::types::payment::PaymentPreimage(preimage_arr);
 
                 match l402::verify_l402_binding(&mac, binding, module.root_key.clone(), preimage) {
+                    // Before the claim, so the token still buys what it paid for.
+                    Ok(_) if !token_pays(&mac, amount_msat, unbound_msat) => {
+                        info!("💸 L402 token paid less than this request costs");
+                        return 402;
+                    }
                     Ok(_) => {
                         info!("✅ L402 auto-detect verification successful");
                         LAST_PAYMENT_METHOD.with(|m| m.set(Some(PaymentMethod::Lightning)));
@@ -3447,6 +3617,11 @@ pub fn l402_access_handler(
                         module.root_key.clone(),
                         preimage,
                     ) {
+                        // Before the claim, so the token still buys what it paid for.
+                        Ok(_) if !token_pays(&mac, amount_msat, unbound_msat) => {
+                            info!("💸 L402 token paid less than this request costs");
+                            return 402;
+                        }
                         Ok(_) => {
                             info!("✅ L402 verification successful");
                             LAST_PAYMENT_METHOD.with(|m| m.set(Some(PaymentMethod::Lightning)));
@@ -4565,6 +4740,7 @@ fn collect_route_snapshots() -> Vec<manifest::RouteSnapshot> {
             Some(manifest::RouteSnapshot {
                 path: entry.path.clone(),
                 price_msat: conf.amount_msat,
+                price_msat_per_mib: conf.amount_msat_per_mib,
                 macaroon_timeout: conf.macaroon_timeout,
                 lnurl_addr: conf.lnurl_addr.clone(),
                 realm: conf.realm.clone(),
@@ -4783,6 +4959,59 @@ pub unsafe extern "C" fn ngx_http_l402_amount_set(
         info!("⚙️ Set L402 amount_msat to {}", amount);
     };
 
+    std::ptr::null_mut()
+}
+
+/// Directive handler for `l402_amount_msat_per_mib <msat>;`.
+///
+/// # Safety
+/// `cf` and `conf` are the valid, non-null pointers Nginx passes to
+/// directive-parsing callbacks; `conf` points to this location's
+/// `ModuleConfig`. `(*cf).args` holds exactly one argument because the
+/// directive is declared `NGX_CONF_TAKE1`.
+pub unsafe extern "C" fn ngx_http_l402_per_mib_set(
+    cf: *mut ngx_conf_t,
+    _cmd: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: as documented above; `args.add(1)` exists under NGX_CONF_TAKE1.
+    unsafe {
+        let conf = &mut *(conf as *mut ModuleConfig);
+        let args = (*(*cf).args).elts as *mut ngx_str_t;
+        let val = (*args.add(1)).to_str().unwrap_or_default();
+        let Some(rate) = val.parse::<i64>().ok().filter(|r| *r > 0) else {
+            return conf_error(
+                cf,
+                &format!("l402_amount_msat_per_mib: \"{val}\" must be a positive msat amount"),
+            );
+        };
+        conf.amount_msat_per_mib = Some(rate);
+    }
+    std::ptr::null_mut()
+}
+
+/// Directive handler for `l402_size_from <url>;`.
+///
+/// # Safety
+/// `cf` and `conf` are the valid, non-null pointers Nginx passes to
+/// directive-parsing callbacks; `conf` points to this location's
+/// `ModuleConfig`. `(*cf).args` holds exactly one argument because the
+/// directive is declared `NGX_CONF_TAKE1`.
+pub unsafe extern "C" fn ngx_http_l402_size_from_set(
+    cf: *mut ngx_conf_t,
+    _cmd: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: as documented above; `args.add(1)` exists under NGX_CONF_TAKE1.
+    unsafe {
+        let conf = &mut *(conf as *mut ModuleConfig);
+        let args = (*(*cf).args).elts as *mut ngx_str_t;
+        let val = (*args.add(1)).to_str().unwrap_or_default();
+        match ngx_l402_core::parse_size_from(val) {
+            Ok(base) => conf.size_from = Some(base),
+            Err(e) => return conf_error(cf, &format!("l402_size_from: {e}")),
+        }
+    }
     std::ptr::null_mut()
 }
 

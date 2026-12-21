@@ -17,8 +17,9 @@ internet ──▶ nginx-l402 (TLS :443 + paywall) ──▶ blossom (:3000)
 
 - **nginx-l402** — the module; terminates TLS itself (the official nginx image
   ships `http_ssl_module`), returns `402` + invoice on blob **downloads and
-  uploads** (`/upload` + `/mirror`); HEAD/list pass through untouched. Downloads
-  are **realm-scoped**: one payment unlocks every blob for a 10-minute window.
+  uploads** (`/upload` + `/mirror`); HEAD/list pass through untouched. Both are
+  **priced by size**. Downloads are **realm-scoped**: one payment unlocks, for a
+  10-minute window, every blob that costs no more than the one paid for.
 - **blossom** — stores blobs on local disk; anyone may upload after paying, and
   blobs auto-expire after 90 days (`requireAuth: false` + an `expiration` rule).
 - **redis** — module state (pricing, rate limits).
@@ -74,14 +75,16 @@ curl -i https://blossom.YOURDOMAIN/000000000000000000000000000000000000000000000
 ```
 
 Then pay for an upload, store a couple of blobs, and `GET` them: the first read
-`402`s, and after payment the bytes return — **and the same token then fetches the
-other blobs too**, no second payment, until the 10-minute realm window expires.
+`402`s at that blob's price, and after payment the bytes return. **The same token
+then fetches every blob no bigger**, with no second payment, until the 10-minute
+realm window expires. A bigger blob `402`s at its own price, so fetch the largest
+first.
 
 ```bash
-# Reuse the macaroon+preimage from the first paid read on a DIFFERENT blob:
+# Reuse the macaroon+preimage from the first paid read on a smaller blob:
 curl -i -H "Authorization: L402 <macaroon>:<preimage>" \
   https://blossom.YOURDOMAIN/<another-sha256>
-#   expect: HTTP/2 200 — the realm token covers every blob here
+#   expect: HTTP/2 200
 ```
 
 ## Enable Cashu (optional)
@@ -135,11 +138,12 @@ CASHU_REDEEM_ON_LIGHTNING=false
   `expiration` duration format and that `requireAuth: false` is supported by your
   blossom-server version — the schema evolves.
 - **Macaroon scoping** — downloads use `l402_realm "blossom-read"`, so one payment
-  covers **every** blob this location serves for the `l402_macaroon_timeout` window
-  (10 min here) instead of one payment per blob. A client that needs N related
-  blobs pays once. Note `l402_indefinite_access on` is **required**
-  alongside a realm: it disables the single-use preimage check, without which the
-  first request claims the preimage and the rest are rejected as replays.
+  covers every blob this location serves, up to the price paid, for the
+  `l402_macaroon_timeout` window (10 min here) instead of one payment per blob. A
+  client that needs N related blobs pays once. Note `l402_indefinite_access on` is
+  **required** alongside a realm: it disables the single-use preimage check,
+  without which the first request claims the preimage and the rest are rejected
+  as replays.
 - **Paid uploads** — `/upload` and `/mirror` are gated. A paying client
   (**payblob**) PUTs, gets `402`, and re-sends with payment, so a large blob
   crosses the wire **twice** (`PUT -> 402 -> re-PUT`). The `HEAD /upload`
@@ -154,10 +158,12 @@ CASHU_REDEEM_ON_LIGHTNING=false
   90 days regardless of amount — pricing
   *by* payment would need ngx_l402 to pass a TTL to the storage layer, which it
   can't today.
-- **Pricing is flat per blob** — a 1 KB blob and a 1 GB blob both cost 10 sats,
-  and uploads are uncapped (`client_max_body_size 0`). Simple, and fine when your
-  blobs are roughly one size or you trust who's paying. Set `client_max_body_size`
-  if you'd rather bound what one payment can store.
+- **Pricing is by size.** 100 msat per MiB (~100 sats per GiB), 10 sats at least.
+  An upload is priced by its `Content-Length`, a download by the size blossom
+  gives for the blob (`l402_size_from`), however it was stored. A `/mirror` body
+  is a URL, not the blob, so it costs what the largest blob it may store would:
+  the rate × `upload.maxSize` (50 GiB in `blossom-config.yml`). Change the two
+  together.
 - **Read and write realms don't cross** — a `blossom-read` token is rejected on the
   upload route: realms are matched exactly, and the method binding rules it out
   independently. Uploads stay per-blob on purpose (each one holds disk for 90 days);
@@ -173,12 +179,14 @@ A realm token sells a **window of egress**, so the two knobs interact:
 - **`l402_macaroon_timeout` must exceed your worst-case fetch.** At the ~20 MB/s
   ceiling below, 400 MB takes ~30s and 2.5 GB about 3 min — the 600s default covers
   both. Shortening the window to curb abuse backfires: the token expires mid-fetch
-  and whatever is left starts `402`-ing.
+  and whatever is left starts `402`-ing. The token is checked as each download
+  starts, so a single blob may take longer than the window.
 - **Bound throughput instead.** `limit_conn blobconn 4` + `limit_rate 5m` caps a
   client at roughly 20 MB/s (`limit_rate` is per connection, and clients commonly
   fetch several blobs at once, so the connection cap is what actually binds).
-- **Price the window, not the blob.** If 10 minutes at 20 MB/s is worth more than
-  10 sats to you, raise `l402_amount_msat_default`.
+- **Re-reads in the window are free.** A token opens any blob up to its price until
+  it expires, so 10 minutes at 20 MB/s (~12 GB) rides on one payment. If that is
+  worth more than 10 sats to you, raise `l402_amount_msat_default`.
 
 ## Cost
 

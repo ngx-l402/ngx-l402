@@ -288,6 +288,8 @@ These are set inside `location {}` blocks in `nginx.conf` (not environment varia
 |---|---|---|---|
 | `l402` | boolean¹ | `off` | Enable L402 protection for this location; nested locations inherit it, and `l402 off` in one of them leaves it free |
 | `l402_amount_msat_default` | integer | — | Price in millisatoshis (overridden by Redis dynamic pricing). Must be positive: `nginx -t` refuses `0`, a negative value or anything that isn't a number. Cashu payment requests carry a whole number of sats, so a sub-sat price is advertised rounded **up** while Lightning is charged exactly; the module warns at startup when the two diverge |
+| `l402_amount_msat_per_mib` | integer | — | Price per MiB of the request, rounded up, never below the location's price; see [Pricing by size](#pricing-by-size) |
+| `l402_size_from` | `http://` or `https://` URL | — | Size a request by what `HEAD <url><path>` answers instead of by its body; needs `l402_amount_msat_per_mib` |
 | `l402_macaroon_timeout` | integer (seconds) | `0` (disabled) | Macaroon validity window; `0` = no expiry |
 | `l402_lnurl_addr` | string | — | Per-location LNURL address for multi-tenant setups |
 | `l402_tenant_ref` | tenant name | — | Pay this location's revenue to a tenant defined with `l402_tenant`; see [config-multi-tenant.md](config-multi-tenant.md#named-tenants) |
@@ -410,9 +412,9 @@ Three things to know before using it:
   preimage on every path in the realm, and the single-use replay check would
   reject the second request. The module rejects the combination at config-parse
   time, so nginx will not start without it.
-- **The realm is not bound to a price.** Two locations sharing a name with
-  different `l402_amount_msat_default` means a token bought at the cheaper one
-  opens the dearer one. Give differently-priced content different realm names.
+- **A token opens only what it paid for.** It records its price
+  (`AmountMsat`), and a path in the realm priced higher answers `402` with a
+  challenge for its own price.
 - **The name is the whole boundary.** Anything naming that realm is reachable
   with one payment, so prefer specific names (`library-2026`) over generic ones
   (`api`), and set `l402_macaroon_timeout` to bound how long access lasts.
@@ -422,6 +424,52 @@ The HTTP method is still bound in realm mode: a `GET` token will not satisfy a
 
 See [Realms](./realm.md) for the full treatment — inheritance, nested realms,
 and what stays bound.
+
+### Pricing by size
+
+`l402_amount_msat_per_mib` charges for each MiB a request moves, rounded up to
+the msat. The location's price, `l402_amount_msat_default` or its Redis price,
+is the floor.
+
+An upload is sized by its `Content-Length`; a request without one gets `411`.
+The token records what it paid (`AmountMsat`), so a token bought for a small
+body gets `402` on a bigger one and still pays for the body it was bought for.
+
+```nginx
+location = /upload {
+    l402                      on;
+    l402_amount_msat_default  10000;   # the floor
+    l402_amount_msat_per_mib  100;
+    proxy_pass                http://store:3000;
+}
+```
+
+A download has no body, so `l402_size_from` asks the upstream: the size is the
+`Content-Length` of `HEAD <url><path>`, with the request's normalized path
+(`$uri`). A `404` costs the floor. Another status, no `Content-Length`, or no
+answer within 5 seconds is a `503`. Proxy that same `$uri`, so the size is the
+size of what is served:
+
+```nginx
+upstream blob_store { server store:3000; }
+
+location /blobs/ {
+    l402                      on;
+    l402_amount_msat_default  10000;
+    l402_amount_msat_per_mib  100;
+    l402_size_from            http://store:3000;
+    l402_realm                "blobs";
+    l402_indefinite_access    on;
+    l402_macaroon_timeout     600;
+    proxy_pass                http://blob_store$uri;
+}
+```
+
+In a realm, a token opens every path priced at or below what it paid, so a
+client fetching several files saves by buying the largest first.
+
+Size only a body that is what the request buys. A Blossom `/mirror` body is a
+URL, so price that flat.
 
 ### Example: auto-detect enabled location
 

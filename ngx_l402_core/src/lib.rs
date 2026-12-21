@@ -8,6 +8,7 @@
 //! runs in seconds with no nginx and no Docker. A silent change to any of these
 //! can strand user funds, so each is pinned by tests in its own module.
 
+mod byte_price;
 mod cashu_error;
 mod dleq;
 mod escaping;
@@ -27,6 +28,9 @@ mod replay_cache;
 mod tenant;
 mod wallet_seed;
 
+pub use byte_price::{
+    amount_caveat, parse_size_from, size_from_head, size_price_msat, size_url, token_covers,
+};
 pub use cashu_error::CashuError;
 pub use dleq::{parse_require_dleq, verify_proof_dleq_offline, DleqCheck};
 pub use escaping::{escape_json, html_escape};

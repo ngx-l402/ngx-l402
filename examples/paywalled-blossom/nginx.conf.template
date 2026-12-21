@@ -45,8 +45,9 @@ http {
 
         # --- Paywalled: blob download by digest (GET /<sha256>[.ext]) ---
         # `l402_realm` binds the macaroon to a named protection space instead of
-        # one exact path, so a SINGLE payment covers every blob served here. A
-        # client that needs N related blobs pays once instead of N times.
+        # one exact path, so a SINGLE payment covers every blob served here that
+        # costs no more than the one it paid for. A client that needs N related
+        # blobs pays once instead of N times by fetching the largest first.
         #
         # The three directives work together:
         #   realm             → one token is valid for any blob in this location
@@ -55,9 +56,13 @@ http {
         #                       replay check. Without it the preimage is claimed on
         #                       the first request and every later one is rejected as
         #                       a replay, which would defeat the realm entirely.
-        location ~ "^/[0-9a-f]{64}(\.[a-z0-9]+)?$" {
+        #
+        # The pattern matches every path blossom serves a blob at.
+        location ~* "^/[0-9a-f]{64}(\.[a-z0-9]{1,10})*/?$" {
             l402 on;
-            l402_amount_msat_default 10000;          # 10 sats per window (see below)
+            l402_amount_msat_default 10000;          # 10 sats at least
+            l402_amount_msat_per_mib 100;            # ~100 sats per GiB
+            l402_size_from           http://blossom:3000;   # sized by blossom
             l402_realm               "blossom-read";
             l402_macaroon_timeout    600;            # one payment → 10 min of pulls
             l402_indefinite_access   on;             # let that token be reused
@@ -74,13 +79,13 @@ http {
             #
             # limit_rate is per connection and clients commonly fetch several
             # blobs concurrently, so limit_conn is what actually caps a client:
-            # 4 × 5 MB/s ≈ 20 MB/s. Fast enough for a real fetch, slow enough that
-            # draining the store at 10 sats isn't worth it. Price the window for
-            # what it can move.
+            # 4 × 5 MB/s ≈ 20 MB/s. Fast enough for a real fetch, and it bounds
+            # what a token can re-read for free in its window: ~12 GB in 10 min.
             limit_conn blobconn 4;
             limit_rate 5m;
 
-            proxy_pass http://$blossom_backend;
+            # $uri is the path l402_size_from priced.
+            proxy_pass http://$blossom_backend$uri;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
@@ -102,7 +107,8 @@ http {
         # (PUT -> 402 -> re-PUT), which is the honest upload flow.
         location = /upload {
             l402 on;
-            l402_amount_msat_default 10000;    # 10 sats to store one blob
+            l402_amount_msat_default 10000;    # 10 sats at least
+            l402_amount_msat_per_mib 100;      # by Content-Length
             l402_macaroon_timeout    0;        # single-use: one pay = one upload
             l402_exempt_methods      HEAD;     # BUD-06 preflight is free (see above)
             proxy_pass http://$blossom_backend;
@@ -112,7 +118,9 @@ http {
         }
         location = /mirror {
             l402 on;
-            l402_amount_msat_default 10000;
+            # Its body is a URL, not the blob, so it pays for the largest blob it
+            # may store: 100 msat/MiB × upload.maxSize (50 GiB, blossom-config.yml).
+            l402_amount_msat_default 5120000;
             l402_macaroon_timeout    0;
             l402_exempt_methods      HEAD;
             proxy_pass http://$blossom_backend;

@@ -306,19 +306,24 @@ on
 (two memory pages by default: 8k with 4 KiB pages, as on x86-64 and most
 arm64 systems; 16k with 8 KiB pages), but that size is not
 an exact limit: a body sent with a `Content-Length` stays in memory up to about
-1.25 times it. The module does not compare lengths itself. Raise the buffer on
-the location if your tools take large arguments:
+1.25 times it. The module does not compare lengths itself. Set
+[`client_max_body_size`](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
+to the buffer size, and raise both on the location if your tools take large
+arguments:
 
 ```nginx
 location /mcp {
     # ...
     client_body_buffer_size 1m;
+    client_max_body_size    1m;
 }
 ```
 
-[`client_max_body_size`](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size)
-is a separate limit: nginx itself answers a larger body with `413` before the
-module sees it.
+With a larger `client_max_body_size`, a body nginx spools is read to the end
+and written to disk before the module refuses it. With the two equal, nginx
+refuses a larger `Content-Length` before reading the body, and a chunked body
+once it passes the limit. `client_max_body_size` covers every request on the
+location, 2026-07-28 clients included.
 
 **Trust.** For these requests the module prices exactly what the upstream will
 run, so nothing depends on the upstream checking headers. It depends instead on

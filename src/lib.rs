@@ -2419,7 +2419,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         mcp_legacy,
     ) = unsafe {
         // NOTE: `authorization` can be null — not every request carries the header.
-        let auth_header = if !r.headers_in.authorization.is_null() {
+        let authorization = if !r.headers_in.authorization.is_null() {
             // SAFETY: `authorization` checked non-null; Nginx guarantees
             // `value.data` is a valid C string for the header lifetime.
             Some(
@@ -2429,11 +2429,19 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                     .to_string(),
             )
         } else {
-            // NUT-24 sends the token in `X-Cashu`, not in Authorization, so a
-            // spec-compliant wallet retries the 402 with a header we would
-            // otherwise ignore and challenge again forever. Fold it into the
-            // same string the Cashu branch below already parses.
-            cashu_token_header(request).map(|token| format!("Cashu {}", token))
+            None
+        };
+        // NUT-24 sends the token in `X-Cashu`, not in Authorization, so a
+        // spec-compliant wallet retries the 402 with a header we would
+        // otherwise ignore and challenge again forever. Fold it into the
+        // same string the Cashu branch below already parses. An Authorization
+        // of another scheme, such as a Blossom client's BUD-02 `Nostr` upload
+        // auth, is for the upstream and must not hide the token.
+        let auth_header = match authorization {
+            Some(auth) if ngx_l402_core::is_payment_scheme(&auth) => Some(auth),
+            other => cashu_token_header(request)
+                .map(|token| format!("Cashu {}", token))
+                .or(other),
         };
 
         let uri = r.uri.to_string();

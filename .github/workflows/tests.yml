@@ -1869,6 +1869,22 @@ jobs:
             exit 1
           fi
           
+          # A Blossom upload carries BUD-02 `Authorization: Nostr …` for the
+          # upstream and pays in `X-Cashu`; the other scheme must not hide it.
+          echo "Testing X-Cashu beside an Authorization of another scheme..."
+          NOSTR_AUTH_CASHU_TOKEN=$(docker exec cashu-mint poetry run cashu send 10)
+          response=$(curl -s -i -w "\n%{http_code}" --max-time 60 \
+            -H "Authorization: Nostr eyJraW5kIjoyNDI0Mn0" \
+            -H "X-Cashu: $NOSTR_AUTH_CASHU_TOKEN" http://0.0.0.0:8000/protected) || true
+          status_code=$(echo "$response" | tail -n1); status_code=${status_code:-000}
+          if [ "$status_code" -ne 200 ]; then
+            echo "Error: X-Cashu beside Authorization: Nostr returned $status_code, expected 200"
+            echo "$response"
+            docker logs nginx-lnd
+            exit 1
+          fi
+          echo "✅ X-Cashu token accepted beside a BUD-02 Authorization"
+
           # Test with invalid Cashu token (insufficient amount)
           echo "Testing with invalid Cashu token (insufficient amount)..."
           

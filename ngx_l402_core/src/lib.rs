@@ -36,7 +36,7 @@ pub use info::{render as render_info, GlobalInfo, LocationInfo};
 pub use keyset_refresh::{
     known_keyset_proofs, KeysetRefresh, KeysetRefreshLimiter, DEFAULT_KEYSET_REFRESH_INTERVAL,
 };
-pub use l402_header::{is_l402_scheme, parse_l402_header_value};
+pub use l402_header::{is_l402_scheme, is_payment_scheme, parse_l402_header_value};
 pub use mcp::{
     classify as classify_mcp_request, classify_body as classify_mcp_body, decode_mcp_name,
     json_content_type as mcp_json_content_type, jsonrpc_error_body, jsonrpc_error_response,

@@ -15,7 +15,9 @@ curl -i https://your-gateway/protected -H "X-Cashu: cashuB..."
 The token must come from a mint in `CASHU_WHITELISTED_MINTS` and cover the route's price.
 
 `Authorization: Cashu <token>` is also accepted and wins if both are sent. It predates
-NUT-24 support here; new clients should use `X-Cashu`.
+NUT-24 support here; new clients should use `X-Cashu`. An `Authorization` header of
+another scheme, such as a Blossom client's BUD-02 `Nostr` upload auth, is the
+upstream's: the `X-Cashu` token beside it still pays.
 
 ---
 

@@ -27,6 +27,7 @@ mod redact;
 mod replay_cache;
 mod tenant;
 mod wallet_seed;
+mod x_lightning;
 
 pub use byte_price::{
     amount_caveat, parse_size_from, size_from_head, size_price_msat, size_url, token_covers,
@@ -59,4 +60,7 @@ pub use tenant::{parse_tenant, Tenant, TenantError, TenantRegistry};
 pub use wallet_seed::{
     derive_wallet_seed, generate_mnemonic, is_valid_mnemonic, wallet_fingerprint, InvalidMnemonic,
     WALLET_SEED_LEN,
+};
+pub use x_lightning::{
+    macaroon_record_key, macaroon_record_key_for, macaroon_record_ttl, parse_preimage,
 };

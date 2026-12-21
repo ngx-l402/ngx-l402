@@ -105,6 +105,49 @@ When Redis is configured (`REDIS_URL`), settled preimages are cached under the k
 
 ---
 
+## BUD-07 `X-Lightning`
+
+A Blossom client sends its BUD-02 upload auth in `Authorization`, which leaves
+no room for an L402 credential. `l402_x_lightning on` lets it pay the same
+invoice the BUD-07 way:
+
+```nginx
+location = /upload {
+    l402                      on;
+    l402_amount_msat_default  10000;
+    l402_x_lightning          on;
+    proxy_pass                http://blossom:3000;
+}
+```
+
+The `402` also carries the invoice in `X-Lightning: <bolt11>`. The client pays
+it and retries with `X-Lightning: <preimage_hex>`. The macaroon minted with the
+invoice waits in Redis under its payment hash, so the preimage passes the same
+checks as the L402 token: path or realm, method, price, expiry and replay. A
+proof that paid less than the request costs, such as one bought for a smaller
+upload under [pricing by size](config-env-vars.md#pricing-by-size), gets a new
+`402` and still pays for what it was bought for. Any other failed proof gets
+`400` with an `X-Reason`:
+
+| `X-Reason` | Cause |
+|---|---|
+| `invalid preimage` | Not 64 hex characters |
+| `unknown or expired invoice` | No invoice from this server has that payment hash, or its record has expired |
+| `payment not valid for this request` | Bought for another path, realm or method, or its macaroon has expired |
+| `payment already used` | The preimage already opened a request |
+
+- An `Authorization: L402` or `Cashu` credential, or an `X-Cashu` token, wins
+  over `X-Lightning`.
+- A `402` to `HEAD` offers no `X-Lightning`: its macaroon is bound to `HEAD`, so
+  the payment would be refused on the request that follows.
+- A payment can be redeemed for `l402_macaroon_timeout` after the `402`, or for
+  `L402_PREIMAGE_TTL_SECONDS` (a day by default) when that is `0`.
+- nginx refuses the directive without `REDIS_URL`. While Redis can't be
+  reached, a `402` offers no `X-Lightning`, and a proof gets `503`; the
+  payment stays good for a retry.
+
+---
+
 ## Wallet Compatibility
 
 > [!NOTE]

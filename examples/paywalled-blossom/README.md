@@ -131,6 +131,21 @@ CASHU_WHITELISTED_MINTS=https://testnut.cashu.space
 CASHU_REDEEM_ON_LIGHTNING=false
 ```
 
+## Paying uploads with X-Lightning
+
+`/upload` and `/mirror` also put their invoice in an `X-Lightning` header
+(`l402_x_lightning on`), so a client whose `Authorization` carries its BUD-02
+upload auth can still pay with Lightning: it pays the invoice and re-sends the
+upload with the preimage in `X-Lightning` (BUD-07). Blob downloads leave it
+off: a BUD-07 client pays per request, so one that prefers `X-Lightning` would
+pay for every blob instead of once per realm window.
+
+```bash
+curl -si -X PUT --data-binary x https://blossom.YOURDOMAIN/upload \
+  | grep -iE "HTTP/|x-lightning"
+#   expect a 402 with an `x-lightning: lnbc…` line
+```
+
 ## Notes
 
 - **blossom-server config** — base `blossom-config.yml` on the upstream example;
@@ -149,9 +164,11 @@ CASHU_REDEEM_ON_LIGHTNING=false
   crosses the wire **twice** (`PUT -> 402 -> re-PUT`). The `HEAD /upload`
   (BUD-06) preflight is exempt (`l402_exempt_methods HEAD`) and stays free:
   paying it would be wasted, since macaroons are method-bound and a HEAD token
-  is rejected on the `PUT`. Cashu is the clean path: `X-Cashu` rides its own header, so it
-  coexists with a BUD-02 upload auth; L402 rides `Authorization` and only works
-  when the upload carries no auth (this example's `requireAuth: false`). A
+  is rejected on the `PUT`. A BUD-02 upload auth rides `Authorization`, so its
+  payment rides a header of its own: `X-Lightning` (see
+  [above](#paying-uploads-with-x-lightning)) or `X-Cashu`. L402 also rides
+  `Authorization`, so it only works when the upload carries no auth (this
+  example's `requireAuth: false`). A
   `HEAD /<sha>` presence check is free for any client (`l402_exempt_methods HEAD`
   on the download location), so a publisher that only references already-stored
   blobs never PUTs: pay-upload them with payblob, then publish. Storage is a flat

@@ -181,6 +181,20 @@ curl -si -X PUT --data-binary x https://blossom.YOURDOMAIN/upload \
   is a URL, not the blob, so it costs what the largest blob it may store would:
   the rate × `upload.maxSize` (50 GiB in `blossom-config.yml`). Change the two
   together.
+- **Invoice rate limit** — every unpaid `PUT` to `/upload` or `/mirror` mints an
+  invoice, and with `X-Lightning` its macaroon waits in Redis for a day. So each
+  route mints at most 60 a minute per client address, then answers `429` with
+  `Retry-After`. A paying client needs one per upload and waits on each payment,
+  so it stays well under. The limit keys on the connection's address: behind a
+  CDN or load balancer, set
+  [`set_real_ip_from`](../../docs/config-env-vars.md#rate-limiting-behind-a-proxy),
+  or every client shares one bucket.
+- **Browser clients** — BUD-01 wants `Access-Control-Allow-Origin: *` on every
+  response. blossom adds it, but the module's own `402`, `400` and `429` never
+  reach blossom, so nginx adds it on `/upload` and `/mirror` and exposes
+  `WWW-Authenticate`, `X-Lightning`, `X-Cashu`, `X-Reason` and `Retry-After` to
+  scripts. The CORS preflight (`OPTIONS`) can't pay, so it is exempt and blossom
+  answers it.
 - **Read and write realms don't cross** — a `blossom-read` token is rejected on the
   upload route: realms are matched exactly, and the method binding rules it out
   independently. Uploads stay per-blob on purpose (each one holds disk for 90 days);

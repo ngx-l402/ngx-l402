@@ -106,13 +106,23 @@ http {
         # preflight carries RequestMethod = HEAD and is rejected on the PUT. The
         # client pays the PUT directly, so the blob crosses the wire twice
         # (PUT -> 402 -> re-PUT), which is the honest upload flow.
+        #
+        # OPTIONS is exempt too: a browser's CORS preflight can't pay, and a 402
+        # to it stops the upload, so blossom answers it. BUD-01 wants
+        # Access-Control-Allow-Origin on every response, but the module's own
+        # 402/400/429 never reach blossom, so nginx adds it (`always`: else 4xx
+        # go without) and hides blossom's copy, since two of them fail CORS.
         location = /upload {
             l402 on;
             l402_amount_msat_default 10000;    # 10 sats at least
             l402_amount_msat_per_mib 100;      # by Content-Length
             l402_macaroon_timeout    0;        # single-use: one pay = one upload
-            l402_exempt_methods      HEAD;     # BUD-06 preflight is free (see above)
+            l402_exempt_methods      HEAD OPTIONS;  # preflights are free (see above)
             l402_x_lightning         on;       # BUD-07 payment beside BUD-02 auth
+            l402_invoice_rate_limit  60r/m;    # 1/s: every upload waits on a payment
+            add_header Access-Control-Allow-Origin * always;
+            add_header Access-Control-Expose-Headers "WWW-Authenticate, X-Lightning, X-Cashu, X-Reason, Retry-After" always;
+            proxy_hide_header Access-Control-Allow-Origin;
             proxy_pass http://$blossom_backend;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -124,8 +134,12 @@ http {
             # may store: 100 msat/MiB × upload.maxSize (50 GiB, blossom-config.yml).
             l402_amount_msat_default 5120000;
             l402_macaroon_timeout    0;
-            l402_exempt_methods      HEAD;
+            l402_exempt_methods      HEAD OPTIONS;
             l402_x_lightning         on;
+            l402_invoice_rate_limit  60r/m;
+            add_header Access-Control-Allow-Origin * always;
+            add_header Access-Control-Expose-Headers "WWW-Authenticate, X-Lightning, X-Cashu, X-Reason, Retry-After" always;
+            proxy_hide_header Access-Control-Allow-Origin;
             proxy_pass http://$blossom_backend;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

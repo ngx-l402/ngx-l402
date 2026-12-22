@@ -122,7 +122,8 @@ Environment=ROOT_KEY=your-root-key
 
 > **Not configuring Redis and Redis being down are different.** Leaving
 > `REDIS_URL` unset is a choice, and the module degrades to the per-worker cache
-> above. A `REDIS_URL` that is set but unreachable is an outage: Lightning
+> above. A `REDIS_URL` that is set but unreachable is an outage, and so is a
+> Redis that takes more than half a second to connect or answer: Lightning
 > credentials are refused with **503** and P2PK Cashu tokens with **500** until
 > Redis returns, since an attacker who can take Redis down would otherwise reuse
 > a single payment without limit. Standard-mode Cashu tokens are still accepted:

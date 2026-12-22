@@ -2311,6 +2311,10 @@ enum PaymentMethod {
 thread_local! {
     static LAST_PAYMENT_METHOD: std::cell::Cell<Option<PaymentMethod>> =
         const { std::cell::Cell::new(None) };
+    // Why `l402_access_handler` refused a Cashu token, for the wrapper to send
+    // as `X-Reason` when the token came in `X-Cashu`.
+    static LAST_CASHU_REASON: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Every `Mcp-Method`, `Mcp-Name` and `MCP-Protocol-Version` value of one
@@ -2656,6 +2660,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     // Check if L402 is enabled for this location
     let (
         auth_header,
+        from_x_cashu,
         uri,
         method,
         amount_msat,
@@ -2696,11 +2701,12 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         // same string the Cashu branch below already parses. An Authorization
         // of another scheme, such as a Blossom client's BUD-02 `Nostr` upload
         // auth, is for the upstream and must not hide the token.
-        let auth_header = match authorization {
-            Some(auth) if ngx_l402_core::is_payment_scheme(&auth) => Some(auth),
-            other => payment_header(request, "x-cashu")
-                .map(|token| format!("Cashu {}", token))
-                .or(other),
+        let (auth_header, from_x_cashu) = match authorization {
+            Some(auth) if ngx_l402_core::is_payment_scheme(&auth) => (Some(auth), false),
+            other => match payment_header(request, "x-cashu") {
+                Some(token) => (Some(format!("Cashu {}", token)), true),
+                None => (other, false),
+            },
         };
 
         let uri = r.uri.to_string();
@@ -2766,6 +2772,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
 
         (
             auth_header,
+            from_x_cashu,
             uri.clone(),
             method,
             amount_msat,
@@ -3213,6 +3220,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                 "payment not valid for this request"
             })
         }
+        // A refused X-Cashu token is a failed BUD-07 proof too, 400 even where
+        // the Cashu check said 401. Our own failure has no reason.
+        _ if from_x_cashu => LAST_CASHU_REASON.with(|r| r.take()),
         _ => None,
     };
     let result = if x_reason.is_some() { 400 } else { result };
@@ -3318,7 +3328,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         ngx_log_error!(
             NGX_LOG_INFO,
             log_ref,
-            "L402 X-Lightning proof refused: {}",
+            "L402 payment proof refused: {}",
             reason
         );
         // SAFETY: as above.
@@ -3646,8 +3656,10 @@ pub fn l402_access_handler(
     // token without an `AmountMsat` caveat is taken to have paid.
     unbound_msat: Option<i64>,
 ) -> isize {
-    // Reset so the wrapper never reads a stale method from a prior request.
+    // Reset so the wrapper never reads a stale method or reason from a prior
+    // request.
     LAST_PAYMENT_METHOD.with(|m| m.set(None));
+    LAST_CASHU_REASON.with(|r| r.set(None));
 
     let module = match MODULE.get() {
         Some(m) => m,
@@ -3691,6 +3703,7 @@ pub fn l402_access_handler(
                 Ok(Err(e)) => {
                     let status = e.http_status();
                     error!("❌ Error verifying Cashu token ({}): {}", status, e);
+                    LAST_CASHU_REASON.with(|r| r.set(e.reason()));
                     return status;
                 }
                 Err(_) => {

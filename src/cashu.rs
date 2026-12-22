@@ -1021,7 +1021,7 @@ async fn resolve_token_proofs(
         KeysetRefresh::Throttled {
             mint_answered: true,
         } => {
-            return Err(CashuError::BadCredential(format!(
+            return Err(CashuError::Invalid(format!(
                 "Failed to extract proofs: {}",
                 first_err
             )))
@@ -1058,7 +1058,7 @@ async fn resolve_token_proofs(
         .await
         .map_err(|e| CashuError::Internal(format!("Failed to load keysets: {}", e)))?;
     let proofs = known_keyset_proofs(token, &keysets)
-        .map_err(|e| CashuError::BadCredential(format!("Failed to extract proofs: {}", e)))?;
+        .map_err(|e| CashuError::Invalid(format!("Failed to extract proofs: {}", e)))?;
     info!(
         "✅ Token resolved after refetching keysets for {}",
         wallet.mint_url
@@ -1441,17 +1441,13 @@ pub async fn verify_cashu_token(
 
     if token_already_processed {
         warn!("🚨 Replay attack detected: Cashu token already used (memory cache)");
-        return Err(CashuError::BadCredential(
-            "Cashu token already used".to_string(),
-        ));
+        return Err(CashuError::Spent("Cashu token already used".to_string()));
     }
 
     // Check Redis for replay (read-only check — store happens after successful verification)
     if crate::is_cashu_token_used(token) {
         error!("🚨 Replay attack detected: Cashu token already used (Redis)");
-        return Err(CashuError::BadCredential(
-            "Cashu token already used".to_string(),
-        ));
+        return Err(CashuError::Spent("Cashu token already used".to_string()));
     }
 
     // Decode the token from string
@@ -1459,7 +1455,7 @@ pub async fn verify_cashu_token(
         Ok(token) => token,
         Err(e) => {
             error!("❌ Failed to decode Cashu token: {}", e);
-            return Err(CashuError::BadCredential(format!(
+            return Err(CashuError::Malformed(format!(
                 "Failed to decode Cashu token: {}",
                 e
             )));
@@ -1469,25 +1465,23 @@ pub async fn verify_cashu_token(
     // Calculate total token amount in millisatoshis
     let total_amount = token_decoded
         .value()
-        .map_err(|e| CashuError::BadCredential(format!("Failed to get token value: {}", e)))?;
+        .map_err(|e| CashuError::Malformed(format!("Failed to get token value: {}", e)))?;
 
     // Check if the token unit is in millisatoshis or satoshis
     let unit = token_decoded
         .unit()
-        .ok_or_else(|| CashuError::Unacceptable("Token has no currency unit".to_string()))?;
+        .ok_or_else(|| CashuError::UnitNotAccepted("Token has no currency unit".to_string()))?;
     let total_amount_msat: u64 = if unit == cdk::nuts::CurrencyUnit::Sat {
         u64::from(total_amount)
             .checked_mul(MSAT_PER_SAT)
             .ok_or_else(|| {
-                CashuError::BadCredential(
-                    "Token amount overflows u64 sat→msat conversion".to_string(),
-                )
+                CashuError::Malformed("Token amount overflows u64 sat→msat conversion".to_string())
             })?
     } else if unit == cdk::nuts::CurrencyUnit::Msat {
         u64::from(total_amount)
     } else {
         // Other units not supported
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::UnitNotAccepted(format!(
             "Unsupported token unit: {:?}",
             unit
         )));
@@ -1495,7 +1489,7 @@ pub async fn verify_cashu_token(
 
     // Check if the token amount is sufficient
     if total_amount_msat < amount_msat as u64 {
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::AmountTooLow(format!(
             "Cashu token amount insufficient: {} msat (required: {} msat)",
             total_amount_msat, amount_msat
         )));
@@ -1512,13 +1506,13 @@ pub async fn verify_cashu_token(
     let mint_url = normalize_mint_url(
         &token_decoded
             .mint_url()
-            .map_err(|e| CashuError::BadCredential(format!("Failed to get mint URL: {}", e)))?
+            .map_err(|e| CashuError::Malformed(format!("Failed to get mint URL: {}", e)))?
             .to_string(),
     );
 
     // Check if the mint is whitelisted
     if !is_mint_whitelisted(&mint_url) {
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::MintNotAccepted(format!(
             "Mint {} not whitelisted",
             mint_url
         )));
@@ -1550,7 +1544,7 @@ pub async fn verify_cashu_token(
     };
     let net_amount_msat = total_amount_msat.saturating_sub(input_fee_msat);
     if net_amount_msat < amount_msat as u64 {
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::AmountTooLow(format!(
             "Cashu token amount insufficient after the mint's {} msat input fee: {} msat (required: {} msat)",
             input_fee_msat, net_amount_msat, amount_msat
         )));
@@ -1590,9 +1584,7 @@ pub async fn verify_cashu_token(
                 Ok(false) => {
                     // Same offence as the cache hit above, so the same answer:
                     // losing the claim race must not depend on timing.
-                    Err(CashuError::BadCredential(
-                        "Cashu token already used".to_string(),
-                    ))
+                    Err(CashuError::Spent("Cashu token already used".to_string()))
                 }
                 Err(e) => {
                     warn!(
@@ -1731,22 +1723,18 @@ pub async fn verify_cashu_token_p2pk(
 
     if token_seen {
         warn!("🚨 Replay attack detected: Cashu token already used (memory cache)");
-        return Err(CashuError::BadCredential(
-            "Cashu token already used".to_string(),
-        ));
+        return Err(CashuError::Spent("Cashu token already used".to_string()));
     }
 
     // Check Redis for replay (read-only — store happens after successful verification)
     if crate::is_cashu_token_used(token) {
         error!("🚨 Replay attack detected: Cashu token already used (Redis)");
-        return Err(CashuError::BadCredential(
-            "Cashu token already used".to_string(),
-        ));
+        return Err(CashuError::Spent("Cashu token already used".to_string()));
     }
 
     // Decode and validate token
     let token_decoded = cdk::nuts::Token::from_str(token)
-        .map_err(|e| CashuError::BadCredential(format!("Failed to decode token: {}", e)))?;
+        .map_err(|e| CashuError::Malformed(format!("Failed to decode token: {}", e)))?;
 
     // Extract and normalize the mint URL from the token immediately so that any
     // extra trailing slash or whitespace in the token metadata is stripped before
@@ -1754,12 +1742,12 @@ pub async fn verify_cashu_token_p2pk(
     let mint_url_str = normalize_mint_url(
         &token_decoded
             .mint_url()
-            .map_err(|e| CashuError::BadCredential(format!("Failed to get mint URL: {}", e)))?
+            .map_err(|e| CashuError::Malformed(format!("Failed to get mint URL: {}", e)))?
             .to_string(),
     );
     // Re-parse to a typed MintUrl (needed for ProofInfo and wallet APIs)
     let mint_url = MintUrl::from_str(&mint_url_str).map_err(|e| {
-        CashuError::Unacceptable(format!("Invalid mint URL after normalization: {}", e))
+        CashuError::MintNotAccepted(format!("Invalid mint URL after normalization: {}", e))
     })?;
 
     // Verify mint is whitelisted
@@ -1768,7 +1756,7 @@ pub async fn verify_cashu_token_p2pk(
     ))?;
 
     if !whitelisted_mints.contains(&mint_url_str) {
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::MintNotAccepted(format!(
             "Mint {} not whitelisted",
             mint_url_str
         )));
@@ -1777,30 +1765,28 @@ pub async fn verify_cashu_token_p2pk(
     // Verify amount
     let total_amount = token_decoded
         .value()
-        .map_err(|e| CashuError::BadCredential(format!("Failed to get value: {}", e)))?;
+        .map_err(|e| CashuError::Malformed(format!("Failed to get value: {}", e)))?;
 
     let unit = token_decoded
         .unit()
-        .ok_or_else(|| CashuError::Unacceptable("Token has no currency unit".to_string()))?;
+        .ok_or_else(|| CashuError::UnitNotAccepted("Token has no currency unit".to_string()))?;
     let total_amount_msat: u64 = if unit == cdk::nuts::CurrencyUnit::Sat {
         u64::from(total_amount)
             .checked_mul(MSAT_PER_SAT)
             .ok_or_else(|| {
-                CashuError::BadCredential(
-                    "Token amount overflows u64 sat→msat conversion".to_string(),
-                )
+                CashuError::Malformed("Token amount overflows u64 sat→msat conversion".to_string())
             })?
     } else if unit == cdk::nuts::CurrencyUnit::Msat {
         u64::from(total_amount)
     } else {
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::UnitNotAccepted(format!(
             "Unsupported unit: {:?}",
             unit
         )));
     };
 
     if total_amount_msat < amount_msat as u64 {
-        return Err(CashuError::Unacceptable(format!(
+        return Err(CashuError::AmountTooLow(format!(
             "Insufficient amount: {} < {}",
             total_amount_msat, amount_msat
         )));
@@ -1850,9 +1836,7 @@ pub async fn verify_cashu_token_p2pk(
     // re-submitted under a different token serialization.
     if crate::is_cashu_token_used(&proof_replay_key) {
         error!("🚨 Replay attack detected: proof set already used (proof-key check)");
-        return Err(CashuError::BadCredential(
-            "Cashu token already used".to_string(),
-        ));
+        return Err(CashuError::Spent("Cashu token already used".to_string()));
     }
 
     // Get our public key for P2PK verification (the private key is not needed
@@ -1873,12 +1857,12 @@ pub async fn verify_cashu_token_p2pk(
         .verify_token_p2pk(&token_decoded, spending_condition.clone())
         .await
         .map_err(|e| {
-            CashuError::Unacceptable(format!("Token not locked to our public key: {}", e))
+            CashuError::LockNotAccepted(format!("Token not locked to our public key: {}", e))
         })?;
 
     // cdk's check above ignores the locktime of proofs without refund keys.
     for proof in &proofs {
-        verify_permanent_p2pk_lock(proof).map_err(CashuError::Unacceptable)?;
+        verify_permanent_p2pk_lock(proof).map_err(CashuError::LockNotAccepted)?;
     }
 
     info!("✅ Token verified as P2PK-locked to our public key");
@@ -1917,7 +1901,7 @@ pub async fn verify_cashu_token_p2pk(
                 "⚠️ Proof missing DLEQ and CASHU_REQUIRE_DLEQ=false — admitting \
                  without offline mint-signature verification (insecure)"
             ),
-            Err(e) => return Err(CashuError::BadCredential(e)),
+            Err(e) => return Err(CashuError::Invalid(e)),
         }
     }
     info!(
@@ -1949,7 +1933,7 @@ pub async fn verify_cashu_token_p2pk(
             "🚨 P2PK: rejecting token — mint reports a proof in state {:?} (only Unspent is accepted)",
             bad.state
         );
-        return Err(CashuError::BadCredential(
+        return Err(CashuError::Spent(
             "Token contains proofs that are not unspent at the mint".to_string(),
         ));
     }
@@ -1996,9 +1980,7 @@ pub async fn verify_cashu_token_p2pk(
     // same proofs are rejected by the same atomic SET NX EX slot.
     let claimed = match crate::store_cashu_token_as_used(&proof_replay_key) {
         Ok(false) => {
-            return Err(CashuError::BadCredential(
-                "Cashu token already used".to_string(),
-            ));
+            return Err(CashuError::Spent("Cashu token already used".to_string()));
         }
         Ok(true) => true, // won the race — proceed to persist proofs
         Err(crate::ReplayClaimError::NotConfigured) => {
@@ -2013,9 +1995,7 @@ pub async fn verify_cashu_token_p2pk(
             warn!("⚠️ Redis not configured — Cashu replay protection is in-process only (single-worker)");
             if !PROCESSED_TOKENS.with(|t| t.borrow_mut().claim(&proof_replay_key)) {
                 error!("🚨 Replay attack detected: proof set already used (in-process cache)");
-                return Err(CashuError::BadCredential(
-                    "Cashu token already used".to_string(),
-                ));
+                return Err(CashuError::Spent("Cashu token already used".to_string()));
             }
             false
         }

@@ -2,10 +2,13 @@
 # Checks `l402_x_lightning`: a 402 offers its invoice in BUD-07's X-Lightning
 # header too, the preimage sent back there opens the request it was bought for
 # once, one that paid less than the request costs gets a new 402, and any other
-# proof that can't is refused with 400 and X-Reason. Run against a started nginx
-# container whose image has the module and whose environment reaches Redis and
-# the LND node that issues invoices; a second nginx is served from it on port
-# 8004. <payer> is an LND node (`lncli -n regtest`) that can pay those invoices.
+# proof that can't is refused with 400 and X-Reason. While the `redis` container
+# is paused, a proof gets 503 and a 402 offers no X-Lightning, both within
+# seconds, and the payment still opens the request once Redis is back. Run
+# against a started nginx container whose image has the module and whose
+# environment reaches Redis and the LND node that issues invoices; a second
+# nginx is served from it on port 8004. <payer> is an LND node
+# (`lncli -n regtest`) that can pay those invoices.
 #
 #   test-x-lightning.sh <container> <payer>
 set -euo pipefail
@@ -13,6 +16,10 @@ set -euo pipefail
 container=$1
 payer=$2
 failures=0
+# Seconds a request may take while Redis is stalled. A Redis call gives up after
+# REDIS_TIMEOUT (500 ms), once for each idle connection it tries first, and a
+# request makes at most two.
+bound=3
 
 # `user nginx` as in the image's own config: the workers of an instance started
 # without it run as `nobody`, which can't read the LND cert and macaroon.
@@ -51,9 +58,11 @@ http {
 printf '%s\n' "$conf" | docker exec -i "$container" sh -c 'cat > /tmp/x-lightning.conf'
 # Cashu off: a second instance must not open the main instance's wallet.
 docker exec -e CASHU_ECASH_SUPPORT=false "$container" nginx -c /tmp/x-lightning.conf
-trap 'docker exec "$container" nginx -c /tmp/x-lightning.conf -s quit || true' EXIT
+trap 'docker unpause redis 2>/dev/null || true
+docker exec "$container" nginx -c /tmp/x-lightning.conf -s quit || true' EXIT
 
-# get <path> <header>... — the status line and headers of a GET.
+# get <path> <header>... — the status line and headers of a GET, then how long
+# it took as `took: <seconds>`.
 get() {
     local path=$1
     shift
@@ -61,8 +70,8 @@ get() {
     for h in "$@"; do args+=(-H "$h"); done
     # `${args[@]+...}`: bash before 4.4 treats an empty array as unset under `set -u`.
     docker run --rm --network "container:$container" curlimages/curl:8.11.1 \
-        -s -o /dev/null -D - --max-time 30 ${args[@]+"${args[@]}"} \
-        "http://127.0.0.1:8004$path" | tr -d '\r' || true
+        -s -o /dev/null -D - -w 'took: %{time_total}\n' --max-time 30 \
+        ${args[@]+"${args[@]}"} "http://127.0.0.1:8004$path" | tr -d '\r' || true
 }
 
 # put <path> <bytes> <header>... — the same for a PUT of that many bytes.
@@ -83,12 +92,17 @@ head_of() {
         -s -I --max-time 30 "http://127.0.0.1:8004$1" | tr -d '\r' || true
 }
 
-status() { awk 'NR == 1 { print $2 }' <<<"$1"; }
+status() { awk '$1 ~ "^HTTP/" { print $2; exit }' <<<"$1"; }
 
 # header <response> <name> — the value of that header, empty if absent.
 header() { awk -v h="$2" 'tolower($1) == tolower(h) ":" { sub(/^[^:]*: */, ""); print; exit }' <<<"$1"; }
 
 invoice_of() { grep -o 'invoice="[^"]*"' <<<"$1" | cut -d'"' -f2 || true; }
+
+# fast <response> — `yes` if it came within $bound seconds, else how long it took.
+fast() {
+    awk -v t="$(header "$1" took)" -v b="$bound" 'BEGIN { print (t != "" && t < b) ? "yes" : t "s" }'
+}
 
 check() {
     if [ "$1" = "$2" ]; then
@@ -177,6 +191,22 @@ check "$(status "$resp") $(header "$resp" x-reason)" "400 invalid preimage" "a m
 resp=$(get /xl "X-Lightning: $(printf '%064d' 0)")
 check "$(status "$resp") $(header "$resp" x-reason)" "400 unknown or expired invoice" \
     "a preimage of no invoice issued here"
+
+echo "Redis stalled:"
+preimage=$(pay "$(header "$(get /xl)" x-lightning)")
+check "${preimage:+paid}" paid "an X-Lightning invoice is paid while Redis answers"
+# docker pause freezes Redis, but its kernel still accepts connections and takes
+# in what is sent: connected, never answered.
+docker pause redis >/dev/null
+proof=$(get /xl "X-Lightning: $preimage")
+challenge=$(get /xl)
+docker unpause redis >/dev/null
+check "$(status "$proof")" 503 "its proof gets 503"
+check "$(fast "$proof")" yes "within ${bound}s"
+check "$(status "$challenge") $(header "$challenge" x-lightning)" "402 " "a 402 offers no X-Lightning"
+check "$(fast "$challenge")" yes "within ${bound}s"
+resp=$(get /xl "X-Lightning: $preimage")
+check "$(status "$resp")" 200 "with Redis back, the proof opens the request"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures X-Lightning check(s) failed. The second nginx's log:"

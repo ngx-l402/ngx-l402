@@ -24,7 +24,7 @@ use ngx::http::{
 };
 use ngx::{ngx_log_error, ngx_string};
 use ngx_l402_core::{McpDecision, McpHeaders, McpSource, McpToolPrice};
-use r2d2::Pool;
+use r2d2::{ManageConnection, NopErrorHandler, Pool};
 use redis::Client as RedisClient;
 use redis::Commands;
 use sha2::{Digest, Sha256};
@@ -128,7 +128,41 @@ static REDIS_URL: OnceLock<String> = OnceLock::new();
 static REDIS_POOL_SIZE: OnceLock<u32> = OnceLock::new();
 /// This process's pool, opened on first use. Checked out connections are
 /// returned automatically on drop.
-static REDIS_POOL: OnceLock<Pool<RedisClient>> = OnceLock::new();
+static REDIS_POOL: OnceLock<Pool<RedisManager>> = OnceLock::new();
+
+/// The longest a worker waits on Redis for one step: a connection, pooled or
+/// new, or a reply. Redis answers in well under a millisecond and a lost packet
+/// is resent within about 200 ms, so a Redis this slow has stopped answering,
+/// and the request gets the answer it would get with Redis down.
+const REDIS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// `redis::Client` with every connection bounded by `REDIS_TIMEOUT`. The
+/// client's own manager sets no timeouts, so a Redis that accepts connections
+/// but never answers would hold the worker until it did.
+struct RedisManager(RedisClient);
+
+impl ManageConnection for RedisManager {
+    type Connection = redis::Connection;
+    type Error = redis::RedisError;
+
+    fn connect(&self) -> Result<redis::Connection, redis::RedisError> {
+        // This timeout covers connecting only; the socket is left without one.
+        let conn = self.0.get_connection_with_timeout(REDIS_TIMEOUT)?;
+        // A reply that comes after its read timed out is skipped, so the
+        // connection stays in step and can go back to the pool.
+        conn.set_read_timeout(Some(REDIS_TIMEOUT))?;
+        conn.set_write_timeout(Some(REDIS_TIMEOUT))?;
+        Ok(conn)
+    }
+
+    fn is_valid(&self, conn: &mut redis::Connection) -> Result<(), redis::RedisError> {
+        self.0.is_valid(conn)
+    }
+
+    fn has_broken(&self, conn: &mut redis::Connection) -> bool {
+        self.0.has_broken(conn)
+    }
+}
 
 /// Redemption interval, set by the master when redemption is on; unset means
 /// off. Workers read this instead of the environment, so they cannot reach a
@@ -140,21 +174,33 @@ static CASHU_REDEEM_INTERVAL: OnceLock<u64> = OnceLock::new();
 /// Never built before nginx forks: r2d2 keeps three background threads for the
 /// life of a pool, and a worker inheriting them gets their locks without the
 /// threads that release them — it then dies in `parking_lot` on first checkout.
-fn redis_pool() -> Option<&'static Pool<RedisClient>> {
+fn redis_pool() -> Option<&'static Pool<RedisManager>> {
     if let Some(pool) = REDIS_POOL.get() {
         return Some(pool);
     }
 
     let url = REDIS_URL.get()?;
     let size = REDIS_POOL_SIZE.get().copied().unwrap_or(5);
-    let manager = match RedisClient::open(url.as_str()) {
-        Ok(manager) => manager,
+    let client = match RedisClient::open(url.as_str()) {
+        Ok(client) => client,
         Err(e) => {
             error!("❌ Failed to create the Redis client: {}", e);
             return None;
         }
     };
-    match Pool::builder().max_size(size).build(manager) {
+    // r2d2's defaults hold a worker on a stalled Redis: it waits 30 s for a
+    // connection, and it keeps the whole pool idle and PINGs those one by one
+    // at checkout, each PING its own timeout. So wait no longer than for a
+    // reply, and keep one connection ready, opening others as needed. r2d2
+    // retries a connection that failed to open every half connection_timeout
+    // and logs each failure; the request that needed it logs the outage.
+    match Pool::builder()
+        .max_size(size)
+        .min_idle(Some(1))
+        .connection_timeout(REDIS_TIMEOUT)
+        .error_handler(Box::new(NopErrorHandler))
+        .build(RedisManager(client))
+    {
         Ok(pool) => {
             // A racing thread may have won; either way `get` returns the winner.
             let _ = REDIS_POOL.set(pool);
@@ -2565,18 +2611,12 @@ unsafe fn offer_x_lightning(
     challenge: &str,
     macaroon_timeout: i64,
 ) {
-    // The offer is optional, so during a Redis outage it gives up quickly
-    // rather than hold the worker for r2d2's full connection wait on top of
-    // the one this 402's price lookup already spent.
-    const OFFER_REDIS_WAIT: Duration = Duration::from_secs(1);
     let Some((macaroon, invoice)) = ngx_l402_core::parse_l402_header_value(challenge) else {
         return;
     };
     let stored = extract_payment_hash_from_auth_str(&macaroon).and_then(|payment_hash| {
         let pool = redis_pool().ok_or("Redis unavailable")?;
-        let mut conn = pool
-            .get_timeout(OFFER_REDIS_WAIT)
-            .map_err(|e| e.to_string())?;
+        let mut conn = pool.get().map_err(|e| e.to_string())?;
         conn.set_ex::<_, _, ()>(
             ngx_l402_core::macaroon_record_key(&payment_hash),
             macaroon.as_str(),

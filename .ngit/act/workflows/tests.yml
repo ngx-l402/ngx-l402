@@ -1883,6 +1883,24 @@ jobs:
           fi
           echo "✅ X-Cashu token accepted beside a BUD-02 Authorization"
 
+          # BUD-07 answers a refused X-Cashu token with 400 and an X-Reason;
+          # Authorization: Cashu keeps its 401 or 400, without one.
+          # refused <header> <value> <status and X-Reason> <case>
+          refused() {
+            local resp got
+            resp=$(curl -s -i --max-time 30 -H "$1: $2" http://0.0.0.0:8000/protected | tr -d '\r') || true
+            got="$(awk 'NR == 1 { print $2 }' <<<"$resp") $(awk 'tolower($1) == "x-reason:" { sub(/^[^:]*: */, ""); print; exit }' <<<"$resp")"
+            if [ "$got" != "$3" ]; then
+              echo "Error: $4: got '$got', expected '$3'"
+              echo "$resp"
+              docker logs nginx-lnd
+              exit 1
+            fi
+            echo "✅ $4"
+          }
+          refused X-Cashu "$NOSTR_AUTH_CASHU_TOKEN" "400 token already spent" \
+            "a spent X-Cashu token is refused with 400 and its X-Reason"
+
           # Test with invalid Cashu token (insufficient amount)
           echo "Testing with invalid Cashu token (insufficient amount)..."
           
@@ -1901,6 +1919,8 @@ jobs:
             docker logs nginx-lnd
             exit 1
           fi
+          refused X-Cashu "$INVALID_CASHU_TOKEN" "400 amount too low" \
+            "an X-Cashu token below the price is refused with 400 and its X-Reason"
           
           # Test with malformed Cashu token
           echo "Testing with malformed Cashu token..."
@@ -1931,6 +1951,10 @@ jobs:
             docker logs nginx-lnd
             exit 1
           fi
+          refused Authorization "Cashu $ENCODED_MALFORMED_TOKEN" "401 " \
+            "Authorization: Cashu keeps its 401 for a malformed token, without an X-Reason"
+          refused X-Cashu "$ENCODED_MALFORMED_TOKEN" "400 malformed token" \
+            "a malformed X-Cashu token is refused with 400 and its X-Reason"
           
           # Test whitelisted mints functionality
           echo "Testing whitelisted mints functionality..."

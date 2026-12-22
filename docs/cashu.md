@@ -19,6 +19,27 @@ NUT-24 support here; new clients should use `X-Cashu`. An `Authorization` header
 another scheme, such as a Blossom client's BUD-02 `Nostr` upload auth, is the
 upstream's: the `X-Cashu` token beside it still pays.
 
+### Refused tokens
+
+A refused `X-Cashu` token gets `400` with an `X-Reason`, as
+[BUD-07](https://github.com/hzrd149/blossom/blob/master/buds/07.md#error-handling)
+asks of a failed payment proof:
+
+| `X-Reason` | Cause |
+|---|---|
+| `malformed token` | Can't be decoded |
+| `invalid token` | Names a keyset the mint doesn't have, or in P2PK mode carries a NUT-12 DLEQ proof that is missing or wrong |
+| `token already spent` | Already used here, or in P2PK mode no longer unspent at the mint |
+| `mint not accepted` | Not from a mint in `CASHU_WHITELISTED_MINTS` |
+| `unit not accepted` | Not in `sat` or `msat` |
+| `amount too low` | Below the price once the mint's input fee is taken out |
+| `lock not accepted` | In P2PK mode: not P2PK-locked to the gateway's key, or locked with a locktime |
+
+`Authorization: Cashu` keeps the answers of the L402 scheme it sits beside: `401`
+for a malformed, invalid or spent token, `400` for the rest, and no `X-Reason`.
+A `500` is the gateway's failure and has no reason:
+[don't discard the token](index.md#response-codes).
+
 ---
 
 ## Standard Mode vs P2PK Mode

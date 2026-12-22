@@ -56,8 +56,8 @@ graph TD;
 |---|---|
 | `200` | Payment verified — the upstream response is returned |
 | `402` | No credential presented, or auto-detect found the invoice unpaid. Carries the `WWW-Authenticate` L402 challenge, and `X-Cashu` when Cashu is enabled |
-| `401` | A credential was presented and failed: malformed, tampered, replayed, or the preimage does not match. Carries `WWW-Authenticate: L402`; retry without a credential for a fresh challenge |
-| `400` | A Cashu token from an unlisted mint, in the wrong unit, or below the price once the mint's input fee is taken out |
+| `401` | A credential was presented in `Authorization` and failed: malformed, tampered, replayed, or the preimage does not match. Carries `WWW-Authenticate: L402`; retry without a credential for a fresh challenge |
+| `400` | A Cashu token from an unlisted mint, in the wrong unit, or below the price once the mint's input fee is taken out. Also any refused `X-Cashu` token or `X-Lightning` proof, with an `X-Reason` saying why |
 | `429` | Invoice rate limit hit (`l402_invoice_rate_limit`) |
 | `500` | The gateway failed — an unreachable mint, Lightning node or Redis, or a failed database write, not a problem with your payment |
 | `503` | A Lightning credential arrived while `REDIS_URL` is set but Redis is unreachable; retry once it is back |
@@ -67,7 +67,10 @@ not paid yet. A credential that fails is `401`, never `402` — [the L402
 specification](https://github.com/lightninglabs/L402/blob/master/protocol-specification.md)
 requires this so clients can tell "you need to pay" from "your credential is
 broken". The `400` cases are the ones
-[NUT-24](https://github.com/cashubtc/nuts/blob/main/24.md) names.
+[NUT-24](https://github.com/cashubtc/nuts/blob/main/24.md) names, and a payment
+proof refused in a
+[BUD-07](https://github.com/hzrd149/blossom/blob/master/buds/07.md#error-handling)
+header.
 
 A `500` on a request that carried a Cashu token leaves the token's fate unknown:
 swapping it at the mint and recording the proofs are separate steps, so a failure

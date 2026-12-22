@@ -59,6 +59,15 @@ http {
         #
         # The pattern matches every path blossom serves a blob at.
         location ~* "^/[0-9a-f]{64}(\.[a-z0-9]{1,10})*/?$" {
+            # Reads only. Priced as a download, a BUD-13 upload (PUT /<sha256>) or
+            # mirror (POST) of a blob blossom doesn't hold yet would cost the floor,
+            # and its realm token would pay for any number of uploads, of any size,
+            # until it expires. `return` runs before the paywall; a `limit_except`
+            # deny would run after it, refusing requests already paid.
+            if ($request_method !~ ^(GET|HEAD)$) {
+                add_header Allow "GET, HEAD" always;
+                return 405;
+            }
             l402 on;
             l402_amount_msat_default 10000;          # 10 sats at least
             l402_amount_msat_per_mib 100;            # ~100 sats per GiB

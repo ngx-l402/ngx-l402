@@ -3110,8 +3110,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         )
     };
 
-    // The price found so far is the floor.
-    if let Some(rate) = amount_msat_per_mib {
+    // The price found so far is the floor. A refused X-Lightning proof is
+    // answered without a price, so it isn't sized.
+    if let (Some(rate), None) = (amount_msat_per_mib, x_lightning_refusal) {
         match request_bytes(size_url.as_deref(), content_length) {
             Ok(bytes) => {
                 let priced = ngx_l402_core::size_price_msat(bytes, rate, final_amount);

@@ -46,6 +46,15 @@ http {
             try_files /nonexistent @stored;
         }
         location @stored { return 201; }
+        location /xl-unsized {
+            l402 on;
+            l402_amount_msat_default 1000;
+            l402_amount_msat_per_mib 10000;
+            # Nothing listens there, so no request here can be sized.
+            l402_size_from http://127.0.0.1:9;
+            l402_x_lightning on;
+            try_files /index.html =404;
+        }
     }
 }'
 printf '%s\n' "$conf" | docker exec -i "$container" sh -c 'cat > /tmp/x-lightning.conf'
@@ -170,6 +179,11 @@ check "$(status "$resp") ${invoice:+invoiced}" "402 invoiced" "it doesn't pay fo
 check "$(header "$resp" x-lightning)" "$invoice" "which offers its own invoice in X-Lightning"
 resp=$(put /xl-upload 1024 "$nostr" "X-Lightning: $preimage")
 check "$(status "$resp")" 201 "it still pays for the body it was bought for"
+resp=$(get /xl-unsized)
+check "$(status "$resp")" 503 "a request that can't be sized gets 503"
+resp=$(get /xl-unsized "X-Lightning: not-a-preimage")
+check "$(status "$resp") $(header "$resp" x-reason)" "400 invalid preimage" \
+    "a refused proof there still gets its 400"
 
 echo "Bad proofs:"
 resp=$(get /xl "X-Lightning: not-a-preimage")
@@ -179,8 +193,9 @@ check "$(status "$resp") $(header "$resp" x-reason)" "400 unknown or expired inv
     "a preimage of no invoice issued here"
 
 if [ "$failures" -ne 0 ]; then
-    echo "$failures X-Lightning check(s) failed. The second nginx's log:"
+    echo "$failures X-Lightning check(s) failed. The second nginx's log, then the container's:"
     docker exec "$container" cat /tmp/x-lightning.log || true
+    docker logs "$container" || true
     exit 1
 fi
 echo "✅ All X-Lightning checks passed"

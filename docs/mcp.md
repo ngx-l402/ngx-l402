@@ -115,7 +115,7 @@ which is checked before the `405`.
 | Directive | Meaning |
 |---|---|
 | `l402_mcp on\|off;` | Price per tool. Needs `l402 on;` for the location, set there or inherited — nginx refuses to start otherwise. |
-| `l402_mcp_tool <name> <msat>\|free;` | One tool's price, or `free` to let it pass unpaid. Repeat per tool; the name is compared exactly with the decoded `Mcp-Name`. |
+| `l402_mcp_tool <name> <msat>\|free;` | One tool's price, or `free` to let it pass unpaid. Repeat per tool; the name is compared exactly with the decoded `Mcp-Name`, except that a resource's URI is compared as a URL: `FILE:///a` costs what `file:///a` does. |
 | `l402_mcp_charge <method>...;` | Methods that cost money. Default `tools/call`. Also accepts `resources/read` (priced by URI) and `prompts/get`, the other methods that carry an `Mcp-Name`. |
 | `l402_mcp_upstream_validates on\|off;` | Declares that the upstream rejects a request whose `Mcp-Method` / `Mcp-Name` disagree with its body. Required by `l402_mcp on`. |
 | `l402_mcp_legacy on\|off;` | Also serve clients on protocol versions before 2026-07-28, by reading the method and the tool from the request body. Default `off`. See [Older clients](#older-clients). |
@@ -142,6 +142,11 @@ and `-_.~/`:
 SET mcp-tool:/mcp:summarize 8000
 SET "mcp-tool:/mcp:get%20weather" 2000     # tool "get weather"
 ```
+
+A resource goes by the URI in its `l402_mcp_tool` line, or without a line by the
+normal form of the URI (`file:///a`, not `FILE:///b/../a`). A server can accept
+spellings a URL parser doesn't know, such as a template that decodes `%61`, so
+where `resources/read` is charged make the default price the highest one.
 
 ---
 

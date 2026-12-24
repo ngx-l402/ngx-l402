@@ -61,6 +61,7 @@ http {
             l402_mcp_charge tools/call resources/read;
             l402_amount_msat_default 1000;
             l402_mcp_tool file:///free free;
+            l402_mcp_tool file:///premium 5000;
             proxy_pass http://127.0.0.1:8003;
         }
         location /mcp-legacy {
@@ -245,6 +246,8 @@ read -r status body < <(post /mcp "$V" 'Mcp-Method: tools/call' 'Mcp-Name: summa
 check "$(jq -r '.error.data.amount_msat' <<<"$body")" 5000 "l402_mcp_tool sets a tool's price"
 read -r status body < <(post /mcp "$V" 'Mcp-Method: tools/call' 'Mcp-Name: =?base64?c3VtbWFyaXpl?=')
 check "$(jq -r '.error.data.amount_msat' <<<"$body")" 5000 "an encoded name is decoded before pricing"
+read -r status body < <(post /mcp-resources "$V" 'Mcp-Method: resources/read' 'Mcp-Name: FILE:///a/../premium')
+check "$(jq -r '.error.data.amount_msat' <<<"$body")" 5000 "another spelling of a resource's URI costs the same"
 
 echo "Free tools:"
 read -r status _ < <(post /mcp "$V" 'Mcp-Method: tools/call' 'Mcp-Name: ping')

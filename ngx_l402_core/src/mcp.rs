@@ -21,6 +21,7 @@ use base64::Engine;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::fmt::Write;
+use url::Url;
 
 /// The first protocol revision whose servers must validate the mirrored
 /// headers against the body.
@@ -251,7 +252,30 @@ fn charge_or_free(method: &str, name: String, tools: &[(String, McpToolPrice)]) 
     }
     McpDecision::Charged {
         method: method.to_string(),
-        name,
+        name: match method {
+            "resources/read" => resource_name(name, tools),
+            _ => name,
+        },
+    }
+}
+
+/// The name a resource is priced under and its token bound to. A server parses
+/// the URI, so `FILE:///a` and `file:///b/../a` read the same resource as
+/// `file:///a` and must not cost the default price instead of its own. A `free`
+/// line matches only as written: the server may not parse the URI after all.
+fn resource_name(uri: String, tools: &[(String, McpToolPrice)]) -> String {
+    if tools.iter().any(|(n, _)| *n == uri) {
+        return uri;
+    }
+    let Ok(url) = Url::parse(&uri) else {
+        return uri;
+    };
+    match tools
+        .iter()
+        .find(|(n, _)| Url::parse(n).is_ok_and(|listed| listed == url))
+    {
+        Some((listed, _)) => listed.clone(),
+        None => url.into(),
     }
 }
 
@@ -1013,6 +1037,54 @@ mod tests {
                 r#"{"id":1,"method":"resources/read","params":{"name":"file:///free"}}"#
             )),
             Some(JSONRPC_INVALID_PARAMS)
+        );
+    }
+
+    #[test]
+    fn another_spelling_of_a_resource_is_priced_the_same() {
+        let charged = vec!["resources/read".to_string(), "tools/call".to_string()];
+        let tools = [
+            tool("file:///premium", McpToolPrice::Msat(100_000)),
+            tool("HTTPS://Example.com", McpToolPrice::Msat(100_000)),
+            tool("file:///free", McpToolPrice::Free),
+        ];
+        let call = |method: &str, key: &str, name: &str| {
+            let h = headers(&["2026-07-28"], &[method], &[name]);
+            let decision = classify(&h, &charged, &tools, true);
+            let body = format!(r#"{{"id":1,"method":"{method}","params":{{"{key}":"{name}"}}}}"#);
+            let from_body = classify_body(body.as_bytes(), &charged, &tools).0;
+            assert_eq!(decision, from_body, "{name}");
+            decision
+        };
+        let charge = |method: &str, name: &str| McpDecision::Charged {
+            method: method.to_string(),
+            name: name.to_string(),
+        };
+        for (uri, name) in [
+            ("FILE:///premium", "file:///premium"),
+            ("file:///x/../premium", "file:///premium"),
+            ("file:///x/%2e%2e/premium", "file:///premium"),
+            // Named as the operator listed it, which is what the price is found by.
+            ("https://example.com/", "HTTPS://Example.com"),
+            // No line, so the Redis price is found under one spelling.
+            ("FILE:///other", "file:///other"),
+            ("not a uri", "not a uri"),
+            ("FILE:///free", "file:///free"),
+        ] {
+            assert_eq!(
+                call("resources/read", "uri", uri),
+                charge("resources/read", name),
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            call("resources/read", "uri", "file:///free"),
+            McpDecision::Free
+        );
+        // A tool's name is no URI, whatever it looks like.
+        assert_eq!(
+            call("tools/call", "name", "A:b"),
+            charge("tools/call", "A:b")
         );
     }
 

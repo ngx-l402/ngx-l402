@@ -2766,7 +2766,8 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         let size_url = conf
             .size_from
             .as_deref()
-            .map(|base| ngx_l402_core::size_url(base, r.uri.as_bytes()));
+            .map(|base| ngx_l402_core::size_url(base, r.uri.as_bytes()).ok_or(400))
+            .transpose();
         let content_length = r.headers_in.content_length_n;
         let x_lightning = conf.x_lightning.unwrap_or(false);
 
@@ -3160,7 +3161,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     // The price found so far is the floor. A refused X-Lightning proof is
     // answered without a price, so it isn't sized.
     if let (Some(rate), None) = (amount_msat_per_mib, x_lightning_refusal) {
-        match request_bytes(size_url.as_deref(), content_length) {
+        match size_url.and_then(|url| request_bytes(url.as_deref(), content_length)) {
             Ok(bytes) => {
                 let priced = ngx_l402_core::size_price_msat(bytes, rate, final_amount);
                 if priced > final_amount {

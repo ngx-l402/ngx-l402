@@ -127,6 +127,8 @@ check "$(status_of -H "Authorization: $big" "$B/blob/big")" 200 "the dearer toke
 check "$(status_of -H "Authorization: $big" "$B/blob/small")" 200 "and the cheaper file"
 read -r status mac inv < <(request "$B/blob/missing")
 check "$(msat "$inv")" 1000 "a file upstream doesn't have costs the floor"
+# Proxied as $uri, this is a request for /blob/big.
+check "$(status_of "$B/blob/big%3Fx")" 400 "a path the upstream would read as another is refused"
 
 echo "Uploads, priced by the body:"
 read -r status mac inv < <(upload 1024)

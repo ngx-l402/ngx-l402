@@ -16,7 +16,7 @@ services:
   blossom:
     # Blob store (BUD-01/02/03). If this tag is unavailable, clone
     # github.com/hzrd149/blossom-server here and use `build: ./blossom-server`.
-    image: ghcr.io/hzrd149/blossom-server:master
+    image: ghcr.io/hzrd149/blossom-server:6.5.1   # nginx.conf.template's blob pattern follows its paths
     restart: unless-stopped
     volumes:
       - ./blossom-config.yml:/app/config.yml:ro

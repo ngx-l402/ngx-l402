@@ -57,7 +57,11 @@ http {
         #                       the first request and every later one is rejected as
         #                       a replay, which would defeat the realm entirely.
         #
-        # The pattern matches every path blossom serves a blob at.
+        # Exactly the paths blossom-server 6.4.1 and later serve a blob at; the
+        # compose file pins such a version, since older ones find a hash anywhere
+        # in the first path segment. Keep it anchored: this location forwards the
+        # decoded $uri, so the pattern also keeps spaces and line breaks out of
+        # the request blossom receives.
         location ~* "^/[0-9a-f]{64}(\.[a-z0-9]{1,10})*/?$" {
             # Reads only. Priced as a download, a BUD-13 upload (PUT /<sha256>) or
             # mirror (POST) of a blob blossom doesn't hold yet would cost the floor,

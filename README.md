@@ -36,9 +36,10 @@ For local contributor setup on macOS (Docker nginx recommended), see `docs/macos
 
 ## ⚡ Quick Start
 
-> Requires **NGINX 1.30.7+** (stable) or **1.31.9+** (mainline). Older releases,
-> 1.28 and 1.29 included, lack the fixes for the HTTP/2 bugs CVE-2026-123007 and
-> CVE-2026-123633, and the module logs a warning at startup when loaded into one.
+> Requires **NGINX 1.30.9+** (stable) or **1.31.11+** (mainline). Older releases,
+> 1.28 and 1.29 included, lack security fixes, the latest for a worker crash that
+> a TLS 1.3 client can trigger (CVE-2026-141128), and the module logs a warning
+> at startup when loaded into one.
 >
 > Pre-built binaries are published for several NGINX versions — see the assets on
 > the [latest release](https://github.com/ngx-l402/ngx-l402/releases/latest). For

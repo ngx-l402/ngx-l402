@@ -66,7 +66,7 @@ A preimage's marker lives for `L402_PREIMAGE_TTL_SECONDS` or the macaroon's own 
 
 ## Invoice Rate Limiting
 
-Limits how many invoices (402 responses) a single IP can request per route within a time window. This protects your Lightning node from invoice-spam without affecting clients that hold a valid token.
+Limits how many invoices (402 responses) a single IP can request from a `location` within a time window. This protects your Lightning node from invoice-spam without affecting clients that hold a valid token.
 
 ```nginx
 location /api/resource {
@@ -89,7 +89,7 @@ Requests that exceed the limit receive `429 Too Many Requests` with a `Retry-Aft
 
 The rate limit only applies to unauthenticated requests (those that would result in a 402). Requests presenting a valid L402 token bypass it entirely.
 
-**How it works**: Uses a fixed-window Redis counter (`INCR` + `EXPIRE` on first hit) keyed by IP and path. Fails open — if Redis is unavailable, rate limiting is disabled and traffic passes through normally.
+**How it works**: Uses a fixed-window Redis counter (`INCR` + `EXPIRE` on first hit) keyed by IP and `location`, so every URL the `location` serves shares the limit. An IPv6 client is counted by its /64 network. Fails open — if Redis is unavailable, rate limiting is disabled and traffic passes through normally.
 
 ---
 
@@ -103,7 +103,7 @@ The rate limit only applies to unauthenticated requests (those that would result
 | `l402:cashu_token:<sha256>` | Spent Cashu token: a hash of the token, or in P2PK mode of its proofs, so a re-encoded token still matches | `L402_CASHU_TOKEN_TTL_SECONDS` |
 | `l402:settled:<payment hash>` | Settled preimage cached by auto-detect | `L402_PREIMAGE_TTL_SECONDS` |
 | `l402:macaroon:<payment hash>` | Macaroon of an invoice offered in `X-Lightning`, for its preimage to redeem | `l402_macaroon_timeout`, or `L402_PREIMAGE_TTL_SECONDS` when that is `0` |
-| `l402:invoice_rate:<sha256>` | Invoice rate-limit counter for a client and route | The rate-limit window |
+| `l402:invoice_rate:<sha256>` | Invoice rate-limit counter for a client and `location` | The rate-limit window |
 | `cashu:proof_lnurl:<sha256>` | Which tenant a Cashu proof belongs to | Until the proof is spent — see [Multi-Tenant](./config-multi-tenant.md) |
 
 Run Redis with `maxmemory-policy noeviction`: an evicted replay marker makes its credential usable again.

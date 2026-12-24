@@ -294,7 +294,7 @@ These are set inside `location {}` blocks in `nginx.conf` (not environment varia
 | `l402_macaroon_timeout` | integer (seconds) | `0` (disabled) | Macaroon validity window; `0` = no expiry |
 | `l402_lnurl_addr` | string | — | Per-location LNURL address for multi-tenant setups |
 | `l402_tenant_ref` | tenant name | — | Pay this location's revenue to a tenant defined with `l402_tenant`; see [config-multi-tenant.md](config-multi-tenant.md#named-tenants) |
-| `l402_invoice_rate_limit` | `<N>r/s`, `<N>r/m`, `<N>r/h`, or `<N>` (per minute) | disabled | Max invoice generation rate per IP per route |
+| `l402_invoice_rate_limit` | `<N>r/s`, `<N>r/m`, `<N>r/h`, or `<N>` (per minute) | disabled | Max invoice generation rate per IP per `location` |
 | `l402_auto_detect_payment` | boolean¹ | `off` | Server-side payment detection — queries the Lightning node instead of requiring the client to supply the preimage; nested locations inherit it, and `off` in one of them turns it back off |
 | `l402_indefinite_access` | boolean¹ | `off` | Skip the single-use preimage replay check — a single payment stays valid for the macaroon lifetime |
 | `l402_realm` | string | — | Bind the macaroon to a named protection space instead of the exact request path, so one payment authorizes every location sharing the name |

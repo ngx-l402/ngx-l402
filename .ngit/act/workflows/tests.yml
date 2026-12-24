@@ -1783,6 +1783,18 @@ jobs:
           fi
           echo "✅ LND Autodetect successful!"
 
+          # A token issued elsewhere is refused before the node is asked about its
+          # invoice, which it doesn't know: that would end in a 402 or a 500.
+          forged=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 \
+            -H "Authorization: L402 MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgM460twjJAuVrQN-u5JPUZ0aKNWevybkbveRc2DeF2ZAKMDAyMWNpZCBSZXF1ZXN0UGF0aCA9IC9wcm90ZWN0ZWQKMDAyZnNpZ25hdHVyZSCwR6G2lDj1thda81BPwQuo73_shURzPf1XOwuejNLwVwo=" \
+            http://0.0.0.0:8000/protected-auto) || true
+          if [ "$forged" != 401 ]; then
+            echo "Error: a token issued elsewhere returned $forged, expected 401 without a node lookup"
+            docker logs nginx-lnd
+            exit 1
+          fi
+          echo "✅ A token issued elsewhere is refused without a node lookup"
+
           # Test Cashu eCash support
           echo "Testing Cashu eCash support..."
 
@@ -2576,6 +2588,17 @@ jobs:
             exit 1
           fi
           echo "PASS: spoofed X-Forwarded-For still 429"
+
+          # Nor on the URL, which a client can make up just as easily.
+          echo "Request 6, another URL in the location (expect 429)..."
+          sc6=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 \
+            "http://0.0.0.0:8000/rate-limited/$RANDOM") || true
+          if [ "$sc6" != 429 ]; then
+            echo "FAIL: another URL in the location returned $sc6, expected 429"
+            docker logs nginx-lnd
+            exit 1
+          fi
+          echo "PASS: another URL in the location still 429"
 
           # Rate limit counter must be persisted in Redis
           RATE_KEYS=$(docker exec redis redis-cli keys "l402:invoice_rate:*" | wc -l)

@@ -83,6 +83,9 @@ python agent.py \
 Same as Path B, but `--gateway` is your real deployment and `--lnd-rest-url`
 is your own mainnet LND. This is the shape of a production agent.
 
+The agent pays without asking, so it refuses an invoice above `--max-sats`
+(default 1000). Set it just above the price you expect.
+
 ## Auto-detect mode
 
 If the gateway has `l402_auto_detect_payment on`, add `--auto-detect`: the agent

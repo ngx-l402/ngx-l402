@@ -91,6 +91,19 @@ def auth_header(macaroon, preimage=None):
     return f"L402 {macaroon}"
 
 
+# msat in one bitcoin, and in one milli-, micro-, nano- or picobitcoin.
+_MSAT_PER = {"": 10**11, "m": 10**8, "u": 10**5, "n": 100, "p": 0.1}
+
+
+def invoice_sats(invoice):
+    """What a BOLT11 invoice asks for, in sats: lnbc10u1... is 10 microbitcoin."""
+    prefix = invoice.lower().rpartition("1")[0]
+    amount = re.fullmatch(r"ln[a-z]+?(\d+)([munp]?)", prefix)
+    if not amount:
+        raise ValueError("the invoice does not say how much to pay")
+    return int(amount[1]) * _MSAT_PER[amount[2]] / 1000
+
+
 # ----------------------------------------------------------------------------
 # payers
 # ----------------------------------------------------------------------------
@@ -190,6 +203,11 @@ def run(args):
         if not (args.lnd_rest_url and args.lnd_macaroon_hex):
             warn("--payer lnd-rest needs --lnd-rest-url and --lnd-macaroon-hex")
             return 2
+        # Nobody looks at the amount before the node pays it.
+        price = invoice_sats(invoice)
+        if price > args.max_sats:
+            warn(f"not paid: the invoice asks for {price:,.0f} sats, --max-sats is {args.max_sats}")
+            return 1
         preimage = pay_lnd_rest(
             invoice, args.lnd_rest_url, args.lnd_macaroon_hex, not args.lnd_no_verify
         )
@@ -225,6 +243,8 @@ def main():
                    help="fetch /.well-known/l402-services first")
     p.add_argument("--payer", choices=["manual", "lnd-rest"], default="manual",
                    help="how to pay the invoice")
+    p.add_argument("--max-sats", type=int, default=1000,
+                   help="most that --payer lnd-rest pays for the call (default: 1000)")
     p.add_argument("--auto-detect", action="store_true",
                    help="retry with macaroon only (gateway has l402_auto_detect_payment on)")
     p.add_argument("--lnd-rest-url", help="LND REST endpoint, e.g. https://127.0.0.1:8080")

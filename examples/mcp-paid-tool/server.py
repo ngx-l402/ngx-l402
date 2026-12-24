@@ -17,6 +17,7 @@ Configure via environment variables (see .env.example):
     LND_REST_URL       LND REST endpoint used to pay invoices, e.g. https://127.0.0.1:8080
     LND_MACAROON_HEX   hex macaroon with send permission (xxd -ps -c2000 admin.macaroon)
     LND_NO_VERIFY      set to any value to skip TLS verification (self-signed regtest certs)
+    L402_MAX_SATS      most that one call may cost, in sats (default 1000)
 
 Dependencies:  pip install -r requirements.txt
 """
@@ -32,6 +33,7 @@ GATEWAY = os.environ.get("L402_GATEWAY", "http://localhost:8000").rstrip("/")
 LND_REST_URL = os.environ.get("LND_REST_URL")
 LND_MACAROON_HEX = os.environ.get("LND_MACAROON_HEX")
 LND_VERIFY_TLS = os.environ.get("LND_NO_VERIFY", "") == ""
+MAX_SATS = int(os.environ.get("L402_MAX_SATS", "1000"))
 
 _FIELD_RE = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
 
@@ -47,10 +49,28 @@ def _parse_challenge(header_value):
     return macaroon, invoice
 
 
+# msat in one bitcoin, and in one milli-, micro-, nano- or picobitcoin.
+_MSAT_PER = {"": 10**11, "m": 10**8, "u": 10**5, "n": 100, "p": 0.1}
+
+
+def _invoice_sats(invoice):
+    """What a BOLT11 invoice asks for, in sats: lnbc10u1... is 10 microbitcoin."""
+    prefix = invoice.lower().rpartition("1")[0]
+    amount = re.fullmatch(r"ln[a-z]+?(\d+)([munp]?)", prefix)
+    if not amount:
+        raise ValueError("the invoice does not say how much to pay")
+    return int(amount[1]) * _MSAT_PER[amount[2]] / 1000
+
+
 def _pay_invoice(invoice):
     if not (LND_REST_URL and LND_MACAROON_HEX):
         raise RuntimeError(
             "set LND_REST_URL and LND_MACAROON_HEX so the server can pay invoices"
+        )
+    price = _invoice_sats(invoice)
+    if price > MAX_SATS:
+        raise RuntimeError(
+            f"not paid: the invoice asks for {price:,.0f} sats, more than L402_MAX_SATS={MAX_SATS}"
         )
     resp = requests.post(
         f"{LND_REST_URL.rstrip('/')}/v1/channels/transactions",
@@ -88,6 +108,9 @@ def call_paid_api(path: str, method: str = "GET", body: str = "") -> str:
 
     The L402 invoice is paid automatically from the configured Lightning node.
     """
+    # "@other.example/" after the gateway's address would name another host.
+    if not path.startswith("/"):
+        return 'error: path must start with "/"'
     url = f"{GATEWAY}{path}"
     session = requests.Session()
     headers = {"Content-Type": "application/json"} if body else {}

@@ -1,5 +1,7 @@
 name: ngx-l402
 
+# Test credentials throughout, so only the gateways (8000) are published beyond
+# this machine.
 services:
 
   bitcoind:
@@ -8,9 +10,9 @@ services:
     user: root
     command: -regtest -rpcbind=0.0.0.0 -rpcallowip=0.0.0.0/0 -rpcauth=user:63cf03615adebaa9356591f95b07ec7b$$920588e53f94798bda636acac1b6a77e10e3ee7fe57e414d62f3ee9e580cd27a -fallbackfee=0.0001 -zmqpubrawblock=tcp://0.0.0.0:28332 -zmqpubrawtx=tcp://0.0.0.0:28333 -txindex=1
     ports:
-      - "18443:18443"
-      - "28332:28332"
-      - "28333:28333"
+      - "127.0.0.1:18443:18443"
+      - "127.0.0.1:28332:28332"
+      - "127.0.0.1:28333:28333"
     volumes:
       - bitcoin_data:/root/.bitcoin
 
@@ -18,8 +20,8 @@ services:
     image: dperson/torproxy:latest
     container_name: tor
     ports:
-      - "9050:9050"  # SOCKS5 proxy
-      - "9051:9051"  # Control port
+      - "127.0.0.1:9050:9050"  # SOCKS5 proxy
+      - "127.0.0.1:9051:9051"  # Control port
     volumes:
       - tor-data:/var/lib/tor
     restart: unless-stopped
@@ -39,7 +41,7 @@ services:
     image: scsibug/nostr-rs-relay:0.10.0
     container_name: nostr-relay
     ports:
-      - "7000:8080"
+      - "127.0.0.1:7000:8080"
     volumes:
       - nostr-relay-data:/usr/src/app/db
 
@@ -72,8 +74,8 @@ services:
           --nip47-relays=ws://nostr-relay:8080 \
           --rpc-file-mode=0666
     ports:
-      - "9835:9835"
-      - "9996:9996"
+      - "127.0.0.1:9835:9835"
+      - "127.0.0.1:9996:9996"
     volumes:
       - cln-data:/root/.lightning/regtest:rw
     depends_on:
@@ -111,9 +113,9 @@ services:
         fi
         exec lnd --lnddir=/root/.lnd --listen=0.0.0.0:9735 --rpclisten=0.0.0.0:10009 --restlisten=0.0.0.0:8080 --bitcoin.active --bitcoin.regtest --bitcoin.node=bitcoind --bitcoind.rpchost=bitcoind --bitcoind.rpcuser=user --bitcoind.rpcpass=pass --bitcoind.zmqpubrawblock=tcp://bitcoind:28332 --bitcoind.zmqpubrawtx=tcp://bitcoind:28333 --configfile=/data/.lnd/umbrel-lnd.conf --wallet-unlock-password-file=/data/walletpassword.txt --wallet-unlock-allow-create --rpcmiddleware.enable --tlsextradomain=lnd --tlsextraip=127.0.0.1
     ports:
-      - "9735:9735"
-      - "10009:10009"
-      - "8080:8080"
+      - "127.0.0.1:9735:9735"
+      - "127.0.0.1:10009:10009"
+      - "127.0.0.1:8080:8080"
     volumes:
       - lndnode-data:/data:rw
       - lndnode-data:/root/.lnd:rw
@@ -149,9 +151,9 @@ services:
         fi
         lnd --listen=0.0.0.0:9736 --rpclisten=0.0.0.0:10010 --restlisten=0.0.0.0:8081 --bitcoin.active --bitcoin.regtest --bitcoin.node=bitcoind --bitcoind.rpchost=bitcoind --bitcoind.rpcuser=user --bitcoind.rpcpass=pass --bitcoind.zmqpubrawblock=tcp://bitcoind:28332 --bitcoind.zmqpubrawtx=tcp://bitcoind:28333 --configfile=/data/.lnd/umbrel-lnd.conf --wallet-unlock-password-file=/data/walletpassword.txt --wallet-unlock-allow-create
     ports:
-      - "9736:9736"
-      - "10010:10010"
-      - "8081:8081"
+      - "127.0.0.1:9736:9736"
+      - "127.0.0.1:10010:10010"
+      - "127.0.0.1:8081:8081"
     volumes:
       - lndnode-receiver-data:/data:rw
       - lndnode-receiver-data:/root/.lnd:rw
@@ -171,7 +173,7 @@ services:
     expose:
       - "8080"
     ports:
-      - "8443:8080"
+      - "127.0.0.1:8443:8080"
     volumes:
       - "litd-data:/root/.lit"
       - "lndnode-data:/root/.lnd:ro"
@@ -210,7 +212,7 @@ services:
     image: redis:7.2
     container_name: redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes
@@ -219,7 +221,7 @@ services:
     container_name: cashu-mint
     image: cashubtc/nutshell:0.17.0
     ports:
-      - "3338:3338"
+      - "127.0.0.1:3338:3338"
     environment:
       - MINT_LISTEN_HOST=0.0.0.0
       - MINT_LISTEN_PORT=3338
@@ -398,8 +400,8 @@ services:
     environment:
       - JAVA_OPTS=-Xmx512m -Declair.chain=regtest -Declair.server.public-ips.0=eclair -Declair.server.port=9945 -Declair.server.binding-ip=0.0.0.0 -Declair.api.enabled=true -Declair.api.binding-ip=0.0.0.0 -Declair.api.port=8282 -Declair.api.password=eclairpass -Declair.bitcoind.host=bitcoind -Declair.bitcoind.rpcport=18443 -Declair.bitcoind.rpcuser=user -Declair.bitcoind.rpcpassword=pass -Declair.bitcoind.zmqblock=tcp://bitcoind:28332 -Declair.bitcoind.zmqtx=tcp://bitcoind:28333 -Declair.bitcoind.wallet=my_wallet -Declair.node-alias=eclair-node -Declair.trampoline-payments-enable=true -Declair.channel.min-depth=1
     ports:
-      - "9945:9945"
-      - "8282:8282"
+      - "127.0.0.1:9945:9945"
+      - "127.0.0.1:8282:8282"
     volumes:
       - eclair-data:/data
     restart: unless-stopped

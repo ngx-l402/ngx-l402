@@ -138,7 +138,7 @@ fn parse(input: &str, cfg: &Config, base_url: bool) -> Result<Upstream, Invalid>
         return invalid("That host can't be used as an upstream.");
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_public_ip(&ip) || cfg.blocked_ips.contains(&ip) {
+        if !may_connect(&ip, cfg) {
             return invalid("The API must be reachable on a public IP address.");
         }
         // nginx can't check a certificate against an IP address.
@@ -161,6 +161,11 @@ fn parse(input: &str, cfg: &Config, base_url: bool) -> Result<Upstream, Invalid>
         port,
         path,
     })
+}
+
+/// True for a public address that isn't blocked, `::ffff:1.2.3.4` being 1.2.3.4.
+fn may_connect(ip: &IpAddr, cfg: &Config) -> bool {
+    is_public_ip(ip) && !cfg.blocked_ips.contains(&ip.to_canonical())
 }
 
 /// True only for globally routable unicast addresses.
@@ -218,9 +223,7 @@ pub async fn resolve_all_public(
     port: u16,
     cfg: &Config,
 ) -> Result<Vec<IpAddr>, ResolveError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![ip]);
-    }
+    // An IP address "resolves" to itself, and is checked like the others.
     let lookup = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host.to_string(), port)),
@@ -238,10 +241,7 @@ pub async fn resolve_all_public(
     if addrs.is_empty() {
         return Err(ResolveError::Failed(format!("{host} has no DNS records.")));
     }
-    if addrs
-        .iter()
-        .any(|ip| !is_public_ip(ip) || cfg.blocked_ips.contains(ip))
-    {
+    if addrs.iter().any(|ip| !may_connect(ip, cfg)) {
         return Err(ResolveError::NotPublic);
     }
     // IPv4 first: not every VPS has working IPv6 egress.
@@ -446,6 +446,21 @@ mod tests {
         ] {
             assert!(parse_upstream(bad, &c).is_err(), "should reject {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_and_private_addresses_are_refused_in_every_form() {
+        let mut c = cfg();
+        c.blocked_ips = vec!["8.8.8.8".parse().unwrap()];
+        assert!(resolve_public("1.1.1.1", 443, &c).await.is_ok());
+        for ip in ["8.8.8.8", "::ffff:8.8.8.8", "127.0.0.1", "169.254.169.254"] {
+            assert!(resolve_public(ip, 443, &c).await.is_err(), "{ip}");
+        }
+        assert!(parse_upstream("http://[::ffff:8.8.8.8]:8080/", &c).is_err());
+        // A Lightning address can name an IP address too.
+        assert!(lookup_lightning_address("alice@127.0.0.1", &c)
+            .await
+            .is_err_and(|e| e.0.contains("private or blocked")));
     }
 
     #[test]

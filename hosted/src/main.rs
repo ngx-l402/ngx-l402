@@ -965,8 +965,9 @@ async fn sync_all(st: &AppState) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!(e.0))
 }
 
-/// Periodically re-resolve every active upstream. If a name now points at a
-/// private address, take that API offline; if its IPs moved, re-pin.
+/// Periodically re-resolve every active upstream, and its Lightning address. If
+/// a name now points at a private address, take that API offline; if the
+/// upstream's IPs moved, re-pin.
 async fn recheck_upstreams(st: &AppState) {
     let Ok(apis) = st.db.all() else { return };
     let mut found = Vec::new();
@@ -974,14 +975,22 @@ async fn recheck_upstreams(st: &AppState) {
         let Some(up) = nginx::upstream_of(&api, &st.cfg) else {
             continue;
         };
+        // Not pinned: the module looks the wallet up again for each invoice.
+        if let Ok((_, wallet)) = validate::parse_lightning_address(&api.lightning_address) {
+            let lookup = validate::resolve_all_public(&wallet, 443, &st.cfg).await;
+            if matches!(lookup, Err(validate::ResolveError::NotPublic)) {
+                found.push((api, Err("Lightning address")));
+                continue;
+            }
+        }
         match validate::resolve_all_public(&up.host, up.port, &st.cfg).await {
             Ok(addrs) => {
                 let pinned: Option<IpAddr> = api.pinned_ip.parse().ok();
                 if !pinned.is_some_and(|p| addrs.contains(&p)) {
-                    found.push((api, Some(addrs[0])));
+                    found.push((api, Ok(addrs[0])));
                 }
             }
-            Err(validate::ResolveError::NotPublic) => found.push((api, None)),
+            Err(validate::ResolveError::NotPublic) => found.push((api, Err("API"))),
             // Transient DNS trouble: keep serving the IP we already validated.
             Err(validate::ResolveError::Failed(_)) => {}
         }
@@ -994,23 +1003,28 @@ async fn recheck_upstreams(st: &AppState) {
     let _guard = st.writes.lock().await;
     let mut changes = Vec::new();
     let mut updated = Vec::new();
-    for (seen, new_ip) in found {
+    for (seen, result) in found {
         let Ok(Some(mut api)) = st.db.get(&seen.slug) else {
             continue;
         };
         if api.status != Status::Active
             || api.upstream_url != seen.upstream_url
             || api.pinned_ip != seen.pinned_ip
+            || api.lightning_address != seen.lightning_address
         {
             continue;
         }
-        if let Some(ip) = new_ip {
-            tracing::info!(slug = %api.slug, new = %ip, "upstream IP changed, re-pinning");
-            api.pinned_ip = ip.to_string();
-        } else {
-            tracing::warn!(slug = %api.slug, "upstream now resolves to a non-public address, disabling");
-            api.status = Status::Disabled;
-            api.status_reason = Some("The API's domain now points to a private address.".into());
+        match result {
+            Ok(ip) => {
+                tracing::info!(slug = %api.slug, new = %ip, "upstream IP changed, re-pinning");
+                api.pinned_ip = ip.to_string();
+            }
+            Err(whose) => {
+                let reason = format!("The {whose}'s domain now points to a private address.");
+                tracing::warn!(slug = %api.slug, "disabling: {reason}");
+                api.status = Status::Disabled;
+                api.status_reason = Some(reason);
+            }
         }
         changes.push((api.slug.clone(), nginx::render(&api, &st.cfg)));
         updated.push(api);
@@ -1139,4 +1153,52 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recheck_covers_the_lightning_address() {
+        std::env::set_var("GATEWAY_BASE_URL", "https://gw.example.org");
+        let mut cfg = Config::from_env().unwrap();
+        cfg.nginx_include_dir =
+            std::env::temp_dir().join(format!("l402-recheck-{}", std::process::id()));
+        cfg.nginx_dry_run = true;
+        let st = AppState {
+            db: Db::open(std::path::Path::new(":memory:")).unwrap(),
+            nginx: Applier::new(&cfg).unwrap(),
+            limiter: Limiter::new(),
+            writes: tokio::sync::Mutex::new(()),
+            cfg,
+        };
+        let api = |slug: &str, lightning_address: &str| ApiRecord {
+            slug: slug.into(),
+            name: "Weather".into(),
+            upstream_url: "http://1.1.1.1/".into(),
+            pinned_ip: "1.1.1.1".into(),
+            price_sats: 10,
+            lightning_address: lightning_address.into(),
+            origin_secret: "f00d".into(),
+            manage_token_hash: String::new(),
+            status: Status::Active,
+            status_reason: None,
+            created_ip: "1.2.3.4".into(),
+            created_at: 0,
+            updated_at: 0,
+            kind: Kind::Http,
+            tools: vec![],
+            headers_enforced: false,
+            verified: true,
+        };
+        // Addresses instead of names, so the test needs no DNS.
+        st.db.insert(&api("moved234", "alice@127.0.0.1")).unwrap();
+        st.db.insert(&api("stayed23", "alice@8.8.8.8")).unwrap();
+        recheck_upstreams(&st).await;
+        let status = |slug| st.db.get(slug).unwrap().unwrap().status;
+        let (moved, stayed) = (status("moved234"), status("stayed23"));
+        let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
+        assert_eq!((moved, stayed), (Status::Disabled, Status::Active));
+    }
 }

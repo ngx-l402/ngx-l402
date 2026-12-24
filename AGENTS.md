@@ -25,11 +25,11 @@ Full sequences: [docs/building.md](docs/building.md) (from source) and [docs/mac
 # apt: build-essential clang libclang-dev libpcre2-dev zlib1g-dev pkg-config libssl-dev protobuf-compiler
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . "$HOME/.cargo/env"   # rustup can't update the current shell's PATH
-# the module needs nginx 1.30.7+ or 1.31.9+ (v1.4.0); 1.30.7 matches the default image —
+# the module needs nginx 1.30.9+ or 1.31.11+ (v1.5.0); 1.30.9 matches the default image —
 # build against the source of the nginx you target (docs/building.md)
-curl -fsSL https://nginx.org/download/nginx-1.30.7.tar.gz | tar -xz -C /tmp
-cd /tmp/nginx-1.30.7 && ./configure --with-compat && cd -
-export NGINX_SOURCE_DIR=/tmp/nginx-1.30.7
+curl -fsSL https://nginx.org/download/nginx-1.30.9.tar.gz | tar -xz -C /tmp
+cd /tmp/nginx-1.30.9 && ./configure --with-compat && cd -
+export NGINX_SOURCE_DIR=/tmp/nginx-1.30.9
 cargo build --release --features export-modules   # → target/release/libngx_l402_lib.so
 ```
 

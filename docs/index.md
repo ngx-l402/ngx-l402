@@ -82,7 +82,7 @@ missing price, an uninitialised module — are unrelated to payment.
 
 ## Quick Start
 
-> **Note**: This module requires **NGINX 1.30.7+** (stable) or **1.31.9+** (mainline).
+> **Note**: This module requires **NGINX 1.30.9+** (stable) or **1.31.11+** (mainline).
 
 The fastest way to get started is with Docker:
 

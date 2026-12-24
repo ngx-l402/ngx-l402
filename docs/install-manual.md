@@ -1,6 +1,6 @@
 # Manual Installation
 
-> **Note**: This module requires **NGINX 1.30.7+** (stable) or **1.31.9+** (mainline). Older releases lack the fixes for the HTTP/2 bugs CVE-2026-123007 and CVE-2026-123633.
+> **Note**: This module requires **NGINX 1.30.9+** (stable) or **1.31.11+** (mainline). Older releases lack security fixes, the latest for a worker crash that a TLS 1.3 client can trigger (CVE-2026-141128).
 
 ## Steps
 

@@ -1,16 +1,16 @@
-//! nginx's 2026-11-18 security fixes landed in 1.30.7 (stable) and 1.31.9
+//! nginx's 2026-12-09 security fixes landed in 1.30.9 (stable) and 1.31.11
 //! (mainline); 1.28 and 1.29 are end of life and never got them.
 
-/// The boot warning for an nginx `nginx_version` number (`1_030_007` is
-/// 1.30.7) that predates those fixes, or `None` once it has them.
+/// The boot warning for an nginx `nginx_version` number (`1_030_009` is
+/// 1.30.9) that predates those fixes, or `None` once it has them.
 pub fn nginx_security_warning(version: u32) -> Option<String> {
-    if version >= 1_031_009 || (1_030_007..1_031_000).contains(&version) {
+    if version >= 1_031_011 || (1_030_009..1_031_000).contains(&version) {
         return None;
     }
     Some(format!(
-        "nginx {}.{}.{} predates the 2026-11-18 security fixes, including HTTP/2 \
-         memory corruption (CVE-2026-123007, CVE-2026-123633); upgrade to 1.30.7+ \
-         or 1.31.9+ unless your build backports them",
+        "nginx {}.{}.{} predates the 2026-12-09 security fixes, including one for \
+         a worker crash that a TLS 1.3 client can trigger (CVE-2026-141128); upgrade \
+         to 1.30.9+ or 1.31.11+ unless your build backports them",
         version / 1_000_000,
         version / 1000 % 1000,
         version % 1000
@@ -23,10 +23,10 @@ mod tests {
 
     #[test]
     fn warns_only_before_each_branchs_fix() {
-        for v in [1_028_000, 1_029_008, 1_030_006, 1_031_000, 1_031_008] {
+        for v in [1_028_000, 1_029_008, 1_030_008, 1_031_000, 1_031_010] {
             assert!(nginx_security_warning(v).is_some(), "{v}");
         }
-        for v in [1_030_007, 1_030_008, 1_031_009, 1_032_000] {
+        for v in [1_030_009, 1_030_010, 1_031_011, 1_032_000] {
             assert!(nginx_security_warning(v).is_none(), "{v}");
         }
     }

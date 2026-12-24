@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nginx_version: ["1.30.7", "1.31.9"]
+        nginx_version: ["1.30.9", "1.31.11"]
 
     steps:
       - name: Checkout repository

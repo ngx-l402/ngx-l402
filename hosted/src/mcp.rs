@@ -438,9 +438,25 @@ fn judge(none: Answer, wrong: Answer, right: Answer) -> SecretCheck {
     }
 }
 
-/// Call the upstream without the gateway secret, with a wrong one and with the
-/// right one, and see whether it can tell them apart.
+/// Whether the upstream can tell the gateway secret from none and from a wrong
+/// one. It has to twice: a refusal can have another cause, such as a rate limit
+/// that resets just before the right secret is sent.
 pub async fn check_secret(
+    up: &Upstream,
+    ip: IpAddr,
+    is_mcp: bool,
+    secret: &str,
+    wrong: &str,
+) -> Result<SecretCheck, Invalid> {
+    match check_secret_once(up, ip, is_mcp, secret, wrong).await? {
+        SecretCheck::Enforced => check_secret_once(up, ip, is_mcp, secret, wrong).await,
+        failed => Ok(failed),
+    }
+}
+
+/// Call the upstream without the gateway secret, with a wrong one and with the
+/// right one, and compare its answers.
+async fn check_secret_once(
     up: &Upstream,
     ip: IpAddr,
     is_mcp: bool,
@@ -611,6 +627,35 @@ mod tests {
         assert!(found.headers_enforced);
         let check = check_secret(&up, addr.ip(), true, "right", "wrong").await;
         assert_eq!(check.unwrap(), SecretCheck::Enforced);
+    }
+
+    /// A server that never looks at the secret, and whose 403 is a rate limit
+    /// that resets during the check.
+    #[tokio::test]
+    async fn a_rate_limit_that_resets_is_not_a_secret_check() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        async fn server() -> StatusCode {
+            match HITS.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => StatusCode::FORBIDDEN,
+                _ => StatusCode::OK,
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(server));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let up = Upstream {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: "/".into(),
+        };
+
+        let check = check_secret(&up, addr.ip(), false, "right", "wrong").await;
+        assert_eq!(check.unwrap(), SecretCheck::Open);
     }
 
     #[test]

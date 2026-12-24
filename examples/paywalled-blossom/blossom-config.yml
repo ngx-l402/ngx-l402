@@ -4,7 +4,7 @@
 # are the ones specific to running it as a paywalled, publisher-restricted store.
 
 port: 3000
-publicDomain: https://blossom.ngx-l402.org   # your real domain
+publicDomain: blossom.ngx-l402.org   # your real domain, without https://
 
 # Local disk storage for blobs (persisted via the blossom-data volume).
 storage:

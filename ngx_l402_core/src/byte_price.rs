@@ -2,8 +2,6 @@
 //! caveat that keeps a token bought for a cheap request from opening a dear
 //! one.
 
-use std::fmt::Write;
-
 /// The caveat key recording what a token was bought for.
 pub const AMOUNT_CAVEAT: &str = "AmountMsat";
 
@@ -70,20 +68,17 @@ pub fn parse_size_from(value: &str) -> Result<String, String> {
     }
 }
 
-/// The URL asked for the size of `path`: `base` followed by `path`, with every
-/// byte outside unreserved characters and `/` percent-encoded, so the upstream
-/// decodes it back to exactly `path`.
-pub fn size_url(base: &str, path: &[u8]) -> String {
-    let mut url = String::with_capacity(base.len() + path.len());
-    url.push_str(base);
-    for &b in path {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-            url.push(char::from(b));
-        } else {
-            let _ = write!(url, "%{b:02X}");
-        }
-    }
-    url
+/// The URL asked for the size of `path`, or `None` if `path` holds a byte that
+/// a URL path can't hold unencoded.
+///
+/// `proxy_pass http://upstream$uri` sends the decoded path as it is, so the
+/// upstream would take such a byte for something else: `/big?x` is served as
+/// `/big`, while the size of a file named `big?x` is what would be priced.
+pub fn size_url(base: &str, path: &[u8]) -> Option<String> {
+    let path = std::str::from_utf8(path).ok()?;
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b))
+        .then(|| format!("{base}{path}"))
 }
 
 /// The size in a `HEAD` answer. A missing resource is 0 bytes, so it costs the
@@ -193,21 +188,33 @@ mod tests {
     }
 
     #[test]
-    fn size_url_keeps_plain_paths() {
-        let hash = "a".repeat(64);
-        assert_eq!(
-            size_url("http://blossom:3000", format!("/{hash}.bin").as_bytes()),
-            format!("http://blossom:3000/{hash}.bin")
-        );
+    fn size_url_is_the_base_and_the_path() {
+        for path in ["/", "/blobs/v1.2_big-file~.bin", "/a;b=c/d,(e)+@f:$g&h!*'i"] {
+            assert_eq!(
+                size_url("http://store:3000", path.as_bytes()),
+                Some(format!("http://store:3000{path}"))
+            );
+        }
     }
 
+    /// Sent unencoded, each of these reaches another path than the one priced,
+    /// or another request altogether.
     #[test]
-    fn size_url_encodes_what_would_change_the_target() {
-        assert_eq!(
-            size_url("http://b", b"/a b?c#d%e"),
-            "http://b/a%20b%3Fc%23d%25e"
-        );
-        assert_eq!(size_url("http://b", &[b'/', 0xff]), "http://b/%FF");
+    fn size_url_refuses_what_a_url_path_cannot_hold() {
+        for bad in [
+            "/big?x",
+            "/big#x",
+            "/%62ig",
+            "/big HTTP/1.0",
+            "/big\r\nX: y",
+            "/big[1]",
+            "/\\big",
+            "/big\0",
+            "/bíg",
+        ] {
+            assert_eq!(size_url("http://b", bad.as_bytes()), None, "{bad:?}");
+        }
+        assert_eq!(size_url("http://b", &[b'/', 0xff]), None);
     }
 
     #[test]

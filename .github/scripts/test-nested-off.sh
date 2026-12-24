@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks that `l402 off;` and `l402_auto_detect_payment off;` in a nested
 # location override `on` from the enclosing one, while a nested location with
-# no directive of its own still inherits. Run against a started nginx container
-# whose image has the module; a second nginx is served from it on port 8001.
+# no directive of its own still inherits, and that a rejected reload leaves the
+# list of routes alone. Run against a started nginx container whose image has
+# the module; a second nginx is served from it on port 8001.
 #
 #   test-nested-off.sh <container>
 set -euo pipefail
@@ -64,18 +65,36 @@ expect_status /paid/inherit 402 "a nested location with no directive inherits l4
 expect_status /paid/free 200 "a nested l402 off frees the location"
 expect_status /paid/free/paid-again 402 "l402 on below an l402 off charges again"
 
-# /l402/info lists each registered route with its post-merge settings.
+# expect_routes <case>: /l402/info lists each registered route with its
+# post-merge settings.
+expect_routes() {
+    local got want="/paid/free/paid-again=true /paid/no-detect=false /paid=true "
+    got=$(docker run --rm --network "container:$container" curlimages/curl:8.11.1 \
+        -s --max-time 30 http://127.0.0.1:8001/l402/info |
+        jq -r '.locations[] | "\(.path)=\(.auto_detect_payment)"' | sort | tr '\n' ' ') || true
+    if [ "$got" = "$want" ]; then
+        echo "  ✓ $1"
+    else
+        echo "  ✗ $1: auto_detect_payment per route is '$got', want '$want'"
+        failures=$((failures + 1))
+    fi
+}
+
 echo "Auto-detect checks:"
-info=$(docker run --rm --network "container:$container" curlimages/curl:8.11.1 \
-    -s --max-time 30 http://127.0.0.1:8001/l402/info)
-detect=$(jq -r '.locations[] | "\(.path)=\(.auto_detect_payment)"' <<<"$info" | sort | tr '\n' ' ')
-want="/paid/free/paid-again=true /paid/no-detect=false /paid=true "
-if [ "$detect" = "$want" ]; then
-    echo "  ✓ a nested l402_auto_detect_payment off overrides the parent, and on is inherited"
-else
-    echo "  ✗ auto_detect_payment per route: got '$detect', want '$want'"
-    failures=$((failures + 1))
-fi
+expect_routes "a nested l402_auto_detect_payment off overrides the parent, and on is inherited"
+
+# Signalled directly, because `nginx -s reload` checks the file first and would
+# never reach the master. The worker is replaced so that one started after the
+# rejected parse answers.
+echo "Rejected reload checks:"
+docker exec "$container" sh -ec '
+    cd /tmp; pid=$(cat nested-off.pid); mv nested-off.conf accepted.conf
+    { sed "s#/paid#/rejected#" accepted.conf; echo "no_such_directive;"; } > nested-off.conf
+    kill -HUP "$pid"
+    timeout 10 sh -c "until grep -q no_such_directive nested-off.log; do sleep 0.2; done"
+    mv accepted.conf nested-off.conf
+    kill -9 $(cat "/proc/$pid/task/$pid/children")'
+expect_routes "a rejected reload leaves the list of routes alone"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures nested-off check(s) failed"

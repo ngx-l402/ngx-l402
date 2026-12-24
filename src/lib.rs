@@ -80,28 +80,17 @@ fn require_root_key() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Registry of l402-enabled locations, populated at config-parse time and
-/// read at `.well-known/l402-services` request time. Each entry holds the
-/// location's path and a raw pointer to its `ModuleConfig` — the config
-/// lives in nginx's cycle pool, so the pointer remains valid until the
-/// next reload, at which point a fresh worker process is started with a
-/// new registry.
-struct ConfPtr(*const ModuleConfig);
-// SAFETY: the ModuleConfig pointers are written once during single-threaded
-// config-parse and read-only afterwards. nginx's cycle pool guarantees the
-// pointee outlives the registry. There is no aliasing with mutable access.
-unsafe impl Send for ConfPtr {}
-unsafe impl Sync for ConfPtr {}
+/// The `http` block's config: its `l402 on;` locations, listed by the manifest
+/// and `l402_info_endpoint`. Kept in the configuration rather than in a static,
+/// so a reload that fails takes only its own list with it.
+#[derive(Default)]
+pub struct MainConfig {
+    routes: Vec<RouteRegistration>,
+}
 
 struct RouteRegistration {
     path: String,
-    conf: ConfPtr,
-}
-
-static MANIFEST_REGISTRY: OnceLock<std::sync::Mutex<Vec<RouteRegistration>>> = OnceLock::new();
-
-fn manifest_registry() -> &'static std::sync::Mutex<Vec<RouteRegistration>> {
-    MANIFEST_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+    conf: *const ModuleConfig,
 }
 
 /// Tenants defined by `l402_tenant`, read by `merge` to resolve
@@ -1294,14 +1283,6 @@ impl HttpModule for L402Module {
     }
 
     unsafe extern "C" fn preconfiguration(_cf: *mut ngx_conf_t) -> ngx_int_t {
-        // Clear the manifest registry at the start of each config parse.
-        // On `nginx -s reload`, the master parses the new config; without
-        // this clear we'd accumulate stale (path, conf_ptr) entries from
-        // the previous cycle whose pool memory has been freed — reading
-        // them later from /.well-known/l402-services is a use-after-free.
-        if let Ok(mut reg) = manifest_registry().lock() {
-            reg.clear();
-        }
         // A reload re-parses every `l402_tenant`; keeping the old set would
         // turn each one into a duplicate and let removed tenants still resolve.
         if let Ok(mut reg) = tenant_registry().lock() {
@@ -1457,7 +1438,7 @@ unsafe impl HttpModuleLocationConf for L402Module {
 }
 
 unsafe impl HttpModuleMainConf for L402Module {
-    type MainConf = ();
+    type MainConf = MainConfig;
 }
 
 unsafe impl HttpModuleServerConf for L402Module {
@@ -4083,7 +4064,7 @@ pub unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_s) -> isize {
                     lnurl_addrs.insert(addr);
                 }
             }
-            for snap in collect_route_snapshots() {
+            for snap in collect_route_snapshots(L402Module::main_conf(&*cycle)) {
                 if let Some(addr) = snap.lnurl_addr {
                     lnurl_addrs.insert(addr);
                 }
@@ -4178,12 +4159,14 @@ pub unsafe extern "C" fn init_module(cycle: *mut ngx_cycle_s) -> isize {
             let has_lnurl_dest = std::env::var("LNURL_ADDRESS")
                 .map(|a| !a.trim().is_empty())
                 .unwrap_or(false)
-                || collect_route_snapshots().iter().any(|s| {
-                    s.lnurl_addr
-                        .as_deref()
-                        .map(|a| !a.trim().is_empty())
-                        .unwrap_or(false)
-                });
+                || collect_route_snapshots(L402Module::main_conf(&*cycle))
+                    .iter()
+                    .any(|s| {
+                        s.lnurl_addr
+                            .as_deref()
+                            .map(|a| !a.trim().is_empty())
+                            .unwrap_or(false)
+                    });
             if !has_lnurl_dest {
                 ngx_log_error!(
                     NGX_LOG_WARN,
@@ -4936,34 +4919,27 @@ unsafe fn send_json(
 /// Content-phase handler for `l402_manifest`. Serves the
 /// `.well-known/l402-services` capability manifest as JSON via `send_json`
 /// (GET/HEAD only, else 405). The manifest is rebuilt on every request —
-/// cheap because the registry is in-process and small (one entry per
+/// cheap because the list is in-process and small (one entry per
 /// l402-protected location).
 ///
 /// # Safety
 /// `r` must be the non-null, valid request pointer Nginx passes to
 /// content-phase handlers; it stays valid for the handler's lifetime.
 pub unsafe extern "C" fn l402_manifest_content_handler(r: *mut ngx_http_request_t) -> ngx_int_t {
-    let body = manifest::render(&collect_route_snapshots());
-    unsafe { send_json(r, &body, &[]) }
+    let routes = collect_route_snapshots(L402Module::main_conf(unsafe { &*r }));
+    unsafe { send_json(r, &manifest::render(&routes), &[]) }
 }
 
 /// Read each registered route's `ModuleConfig` and build a snapshot. Called
 /// at request time so post-merge values (amount_msat, rate_limit, …) are
 /// reflected.
-fn collect_route_snapshots() -> Vec<manifest::RouteSnapshot> {
-    let Ok(registry) = manifest_registry().lock() else {
-        return Vec::new();
-    };
-    registry
-        .iter()
+fn collect_route_snapshots(main: Option<&MainConfig>) -> Vec<manifest::RouteSnapshot> {
+    main.into_iter()
+        .flat_map(|main| &main.routes)
         .filter_map(|entry| {
-            if entry.conf.0.is_null() {
-                return None;
-            }
-            // SAFETY: the pointer was captured during config parse; the
-            // pointee lives in nginx's cycle pool for the lifetime of the
-            // worker process. No mutable aliasing — we hold a shared ref.
-            let conf = unsafe { &*entry.conf.0 };
+            // SAFETY: the location's config is in the same pool as `main`, which
+            // holds the pointer, and nothing writes to it after the parse.
+            let conf = unsafe { &*entry.conf };
             if !conf.enable.unwrap_or(false) {
                 // `l402 off;` in a child location overrides a parent `on`.
                 return None;
@@ -5023,8 +4999,8 @@ pub unsafe extern "C" fn ngx_http_l402_info_endpoint_set(
 
 /// Content-phase handler for `l402_info_endpoint`. Serves the introspection
 /// document as JSON via `send_json` (GET/HEAD only, else 405), rebuilt per
-/// request — cheap because the registry is in-process and small (one entry
-/// per l402-protected location).
+/// request — cheap because the list is in-process and small (one entry per
+/// l402-protected location).
 ///
 /// No module-level auth by design; operators restrict the location with
 /// standard nginx access controls (`allow`/`deny`, `auth_basic`, a
@@ -5039,29 +5015,21 @@ pub unsafe extern "C" fn l402_info_content_handler(r: *mut ngx_http_request_t) -
         redis_configured: REDIS_URL.get().is_some(),
         cashu_enabled: manifest::cashu_enabled(),
     };
-    let locations = collect_info_locations();
+    let locations = collect_info_locations(L402Module::main_conf(unsafe { &*r }));
     let body = ngx_l402_core::render_info(&global, &locations);
 
     // The document maps the protected surface; shared caches must not keep it.
     unsafe { send_json(r, &body, &[("Cache-Control", "no-store")]) }
 }
 
-/// Walks the same route registry as the capability manifest, so
-/// reload-clearing and post-merge semantics are identical.
-fn collect_info_locations() -> Vec<ngx_l402_core::LocationInfo> {
-    let Ok(registry) = manifest_registry().lock() else {
-        return Vec::new();
-    };
-    registry
-        .iter()
+/// Walks the same route list as the capability manifest.
+fn collect_info_locations(main: Option<&MainConfig>) -> Vec<ngx_l402_core::LocationInfo> {
+    main.into_iter()
+        .flat_map(|main| &main.routes)
         .filter_map(|entry| {
-            if entry.conf.0.is_null() {
-                return None;
-            }
-            // SAFETY: the pointer was captured during config parse; the
-            // pointee lives in nginx's cycle pool for the lifetime of the
-            // worker process. No mutable aliasing — we hold a shared ref.
-            let conf = unsafe { &*entry.conf.0 };
+            // SAFETY: the location's config is in the same pool as `main`, which
+            // holds the pointer, and nothing writes to it after the parse.
+            let conf = unsafe { &*entry.conf };
             if !conf.enable.unwrap_or(false) {
                 return None;
             }
@@ -5079,7 +5047,7 @@ fn collect_info_locations() -> Vec<ngx_l402_core::LocationInfo> {
 }
 
 /// Directive handler for `l402 on|off;`. Enables L402 for the location and
-/// registers it in the manifest route registry.
+/// adds it to the configuration's route list.
 ///
 /// # Safety
 /// `cf` and `conf` are the valid, non-null pointers Nginx passes to
@@ -5113,16 +5081,16 @@ pub unsafe extern "C" fn ngx_http_l402_set(
                 // pointer; the `.well-known/l402-services` handler re-reads the conf
                 // at request time so post-merge values (amount_msat, etc.)
                 // are picked up correctly.
-                if let Some(path) = location_name_str(cf) {
-                    if let Ok(mut reg) = manifest_registry().lock() {
-                        // Skip dup entries — `l402 on;` could appear more
-                        // than once in pathological configs.
-                        if !reg.iter().any(|r| r.path == path && r.conf.0 == conf_ptr) {
-                            reg.push(RouteRegistration {
-                                path,
-                                conf: ConfPtr(conf_ptr),
-                            });
-                        }
+                if let (Some(path), Some(main)) =
+                    (location_name_str(cf), L402Module::main_conf_mut(&*cf))
+                {
+                    // Skip dup entries — `l402 on;` could appear more
+                    // than once in pathological configs.
+                    if !main.routes.iter().any(|r| r.conf == conf_ptr) {
+                        main.routes.push(RouteRegistration {
+                            path,
+                            conf: conf_ptr,
+                        });
                     }
                 }
             }

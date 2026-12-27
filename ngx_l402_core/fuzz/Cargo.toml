@@ -1,0 +1,34 @@
+[package]
+name = "ngx_l402_core-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Detaches this crate from the repository workspace: the targets build under
+# the sanitizer flags cargo-fuzz passes, not the workspace's profile.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ngx_l402_core = { path = ".." }
+
+[[bin]]
+name = "mcp_classify_body"
+path = "fuzz_targets/mcp_classify_body.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "redact_redis_url"
+path = "fuzz_targets/redact_redis_url.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "render_payment_page"
+path = "fuzz_targets/render_payment_page.rs"
+test = false
+doc = false

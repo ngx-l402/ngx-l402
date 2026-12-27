@@ -229,6 +229,7 @@ let h = ngx_array_push(&mut handlers);           // Could be null!
 | Kind | Location | Run with |
 |------|----------|----------|
 | **Unit** — pure logic, no nginx | `#[cfg(test)] mod tests` in `ngx_l402_core/src/*.rs` | `cargo test -p ngx_l402_core` |
+| **Fuzz** — three `ngx_l402_core` functions on mutated input | `ngx_l402_core/fuzz/fuzz_targets/` | `cargo +nightly fuzz run <target>` from `ngx_l402_core` (see its `README.md`) |
 | **Integration** — the real module in nginx, against a real backend | `.github/workflows/tests.yml` | `act -W .github/workflows/tests.yml` |
 
 There is no separate harness. The integration suite *is* `tests.yml`: one `test`

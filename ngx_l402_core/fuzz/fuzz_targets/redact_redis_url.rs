@@ -21,5 +21,16 @@ fuzz_target!(|url: &str| {
             Some("***"),
             "`{out}` still carries userinfo from `{url}`"
         );
+        // Only the userinfo goes: scheme and host are the operator's to read.
+        assert_eq!(
+            out.split_once("://").map(|(scheme, _)| scheme),
+            url.split_once("://").map(|(scheme, _)| scheme),
+            "`{out}` changed the scheme of `{url}`"
+        );
+        assert_eq!(
+            out.rsplit_once('@').map(|(_, host)| host),
+            url.rsplit_once('@').map(|(_, host)| host),
+            "`{out}` changed the host of `{url}`"
+        );
     }
 });

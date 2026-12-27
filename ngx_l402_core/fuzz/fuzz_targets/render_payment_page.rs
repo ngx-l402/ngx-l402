@@ -2,9 +2,9 @@
 
 //! `render_payment_page` embeds the invoice, the macaroon and the Cashu
 //! request into an HTML page with an inline script, so arbitrary strings in
-//! those slots must still render a complete page and must never reach it as
-//! markup of their own. The four strings arrive NUL-separated in one input so
-//! libFuzzer mutates them together.
+//! those slots must still render a complete page, and no `<` from the
+//! macaroon, the Cashu request or the mint may reach it raw. The four strings
+//! arrive NUL-separated in one input so libFuzzer mutates them together.
 
 use libfuzzer_sys::fuzz_target;
 

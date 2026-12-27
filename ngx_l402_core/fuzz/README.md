@@ -9,9 +9,11 @@ feeds it mutated bytes and holds it to its contract:
   (`l402_mcp_legacy`): arbitrary bytes must produce a decision, never a
   panic.
 - `render_payment_page` — the 402 payment page: arbitrary invoice, macaroon
-  and Cashu strings must render a complete page without their markup in it.
+  and Cashu strings must render a complete page, and no `<` from the
+  macaroon, the Cashu request or the mint may reach it raw.
 - `redact_redis_url` — credential redaction for logs: whatever follows
-  `://` must lose its whole userinfo, down to the last `@`.
+  `://` must lose its whole userinfo, down to the last `@`, and keep scheme
+  and host.
 
 ## Running
 
@@ -33,10 +35,11 @@ starts from a well-formed input instead of spending its first minutes
 finding one. A run adds its finds to the corpus directory it was given;
 commit a find as a new seed when it is worth keeping, and delete the rest.
 
-The crate is lockless, like `grpc-server`: a fuzz build is never released
-and resolves current dependencies each time, so it may test newer versions
-than the module ships with. The `Cargo.lock` a build leaves in `fuzz/` is
-ignored.
+The crate is lockless, like `grpc-server`: a fuzz build is never released.
+The first build on a checkout picks current dependencies and writes a
+`Cargo.lock` that later builds keep. The file is ignored, so it never
+reaches the repository, and those versions may be newer than the module
+ships with; `cargo update --manifest-path fuzz/Cargo.toml` picks again.
 
 ## Adding a target
 

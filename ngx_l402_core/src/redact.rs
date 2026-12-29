@@ -1,20 +1,23 @@
 //! Redaction of secrets from connection strings for safe logging.
 
-use url::Url;
+use url::{Position, Url};
 
 /// Redact the credentials of a Redis URL so it can be logged: the userinfo, and
 /// the query, where a unix socket's URL has its password (`?pass=`).
 ///
 /// Parsed rather than cut at '@' or '?', since a password can hold either. One
-/// that doesn't parse is hidden whole, and so is one with a fragment other than
-/// `#insecure`: an unencoded '#' in a password ends the URL there, so the host
-/// and the fragment can each hold a piece of it.
+/// that doesn't parse is hidden whole, and so is one with an '@' or a fragment
+/// other than `#insecure` after the host: an unencoded '/', '?' or '#' in a
+/// password ends the host there, so what comes before and after can each hold a
+/// piece of it.
 pub fn redact_redis_url(url: &str) -> String {
     let hidden = "***".to_string();
     let Ok(mut parsed) = Url::parse(url) else {
         return hidden;
     };
-    if parsed.fragment().is_some_and(|f| f != "insecure") {
+    if parsed[Position::AfterPort..].contains('@')
+        || parsed.fragment().is_some_and(|f| f != "insecure")
+    {
         return hidden;
     }
     if parsed.query().is_some() {
@@ -65,7 +68,7 @@ mod tests {
                 "redis+unix:///run/redis.sock?***",
             ),
             (
-                "unix:///run/redis.sock?pass=to@psecret",
+                "unix:///run/redis.sock?pass=top?secret",
                 "unix:///run/redis.sock?***",
             ),
             (
@@ -86,13 +89,16 @@ mod tests {
     }
 
     #[test]
-    fn hides_a_password_cut_at_a_hash() {
+    fn hides_a_cut_password() {
         for url in [
+            "redis://user:12/psecret@host",
+            "redis://user:12?psecret@host",
+            "unix:///run/redis.sock?pass=to@psecret",
             "redis://host:6379/#user:topsecret@host",
             "unix:///run/redis.sock?pass=to#psecret",
             "redis://:to#psecret@host",
         ] {
-            assert!(!redact_redis_url(url).contains("psecret"), "{url}");
+            assert_eq!(redact_redis_url(url), "***", "{url}");
         }
         assert_eq!(
             redact_redis_url("rediss://:pw@host/#insecure"),

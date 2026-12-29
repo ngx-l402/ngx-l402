@@ -5,7 +5,7 @@
 //! in place of the userinfo and the query and the rest of the URL unchanged.
 
 use libfuzzer_sys::fuzz_target;
-use url::Url;
+use url::{Position, Url};
 
 fuzz_target!(|url: &str| {
     let out = ngx_l402_core::redact_redis_url(url);
@@ -21,6 +21,10 @@ fuzz_target!(|url: &str| {
     assert!(
         matches!(after.query(), None | Some("***")),
         "`{out}` still carries the query of `{url}`"
+    );
+    assert!(
+        !after[Position::AfterPort..].contains('@'),
+        "`{out}` may hold a piece of a password that `{url}` cut short"
     );
     // The operator reads scheme, host and port to see which server it is.
     assert_eq!(

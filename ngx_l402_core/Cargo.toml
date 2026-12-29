@@ -30,3 +30,4 @@ sha2 = "0.11"
 # `Mcp-Name` values outside header-safe text arrive base64-encoded.
 base64 = "0.22.1"
 hex = "0.4"
+url = "2.5"

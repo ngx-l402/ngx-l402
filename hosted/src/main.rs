@@ -633,15 +633,17 @@ async fn update_api(
         .lightning_address
         .as_deref()
         .unwrap_or(&old.lightning_address);
+    // Paused APIs aren't re-checked, so the wallet and the server may have moved.
+    let resumed = req.paused == Some(false) && old.status == Status::Paused;
     if req.lightning_address.is_some()
+        || resumed
         || all_prices(new.price_sats, &new.tools) != all_prices(old.price_sats, &old.tools)
     {
         // A new price can fall outside the wallet's min/max, so re-check either way.
         new.lightning_address =
             check_ln_all(&st, ln_input, &all_prices(new.price_sats, &new.tools)).await?;
     }
-    if req.paused == Some(false) && old.status == Status::Paused && !checked {
-        // Paused APIs aren't re-checked, so the server may have moved meanwhile.
+    if resumed && !checked {
         let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
         new.pinned_ip = validate::resolve_public(&up.host, up.port, &st.cfg)
             .await?
@@ -916,8 +918,10 @@ async fn admin_enable(
     let old = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
     let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+    let prices = all_prices(old.price_sats, &old.tools);
+    check_ln_all(&st, &old.lightning_address, &prices).await?;
     let api = commit(&st, &slug, move |st, api| {
-        if api.upstream_url != old.upstream_url {
+        if api.upstream_url != old.upstream_url || api.lightning_address != old.lightning_address {
             return Err(ApiError::Conflict);
         }
         // Disabled APIs don't count toward the beta cap.
@@ -1159,13 +1163,15 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn recheck_covers_the_lightning_address() {
+    /// A service with these APIs. Their hosts are addresses, so the tests need
+    /// no DNS.
+    fn service(name: &str, apis: &[(&str, &str, Status)]) -> Shared {
         std::env::set_var("GATEWAY_BASE_URL", "https://gw.example.org");
         let mut cfg = Config::from_env().unwrap();
         cfg.nginx_include_dir =
-            std::env::temp_dir().join(format!("l402-recheck-{}", std::process::id()));
+            std::env::temp_dir().join(format!("l402-{name}-{}", std::process::id()));
         cfg.nginx_dry_run = true;
+        cfg.admin_token = Some("token".into());
         let st = AppState {
             db: Db::open(std::path::Path::new(":memory:")).unwrap(),
             nginx: Applier::new(&cfg).unwrap(),
@@ -1173,32 +1179,83 @@ mod tests {
             writes: tokio::sync::Mutex::new(()),
             cfg,
         };
-        let api = |slug: &str, lightning_address: &str| ApiRecord {
-            slug: slug.into(),
-            name: "Weather".into(),
-            upstream_url: "http://1.1.1.1/".into(),
-            pinned_ip: "1.1.1.1".into(),
-            price_sats: 10,
-            lightning_address: lightning_address.into(),
-            origin_secret: "f00d".into(),
-            manage_token_hash: String::new(),
-            status: Status::Active,
-            status_reason: None,
-            created_ip: "1.2.3.4".into(),
-            created_at: 0,
-            updated_at: 0,
-            kind: Kind::Http,
-            tools: vec![],
-            headers_enforced: false,
-            verified: true,
-        };
-        // Addresses instead of names, so the test needs no DNS.
-        st.db.insert(&api("moved234", "alice@127.0.0.1")).unwrap();
-        st.db.insert(&api("stayed23", "alice@8.8.8.8")).unwrap();
+        for (slug, lightning_address, status) in apis {
+            let api = ApiRecord {
+                slug: slug.to_string(),
+                name: "Weather".into(),
+                upstream_url: "http://1.1.1.1/".into(),
+                pinned_ip: "1.1.1.1".into(),
+                price_sats: 10,
+                lightning_address: lightning_address.to_string(),
+                origin_secret: "f00d".into(),
+                manage_token_hash: hash_token("token"),
+                status: status.clone(),
+                status_reason: None,
+                created_ip: "1.2.3.4".into(),
+                created_at: 0,
+                updated_at: 0,
+                kind: Kind::Http,
+                tools: vec![],
+                headers_enforced: false,
+                verified: true,
+            };
+            st.db.insert(&api).unwrap();
+        }
+        Arc::new(st)
+    }
+
+    fn status(st: &AppState, slug: &str) -> Status {
+        st.db.get(slug).unwrap().unwrap().status
+    }
+
+    #[tokio::test]
+    async fn recheck_covers_the_lightning_address() {
+        let st = service(
+            "recheck",
+            &[
+                ("moved234", "alice@127.0.0.1", Status::Active),
+                ("stayed23", "alice@8.8.8.8", Status::Active),
+            ],
+        );
         recheck_upstreams(&st).await;
-        let status = |slug| st.db.get(slug).unwrap().unwrap().status;
-        let (moved, stayed) = (status("moved234"), status("stayed23"));
         let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
-        assert_eq!((moved, stayed), (Status::Disabled, Status::Active));
+        assert_eq!(status(&st, "moved234"), Status::Disabled);
+        assert_eq!(status(&st, "stayed23"), Status::Active);
+    }
+
+    /// The recheck skips an API that isn't live, so its wallet can have moved.
+    #[tokio::test]
+    async fn going_live_again_covers_the_lightning_address() {
+        let st = service(
+            "resume",
+            &[
+                ("paused23", "alice@127.0.0.1", Status::Paused),
+                ("disabled", "alice@127.0.0.1", Status::Disabled),
+            ],
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer token"));
+        let resume = UpdateReq {
+            name: None,
+            upstream_url: None,
+            price_sats: None,
+            lightning_address: None,
+            paused: Some(false),
+            tools: None,
+            rediscover: false,
+        };
+        let resumed = update_api(
+            State(st.clone()),
+            ConnectInfo(SocketAddr::from(([1, 2, 3, 4], 5))),
+            Path("paused23".into()),
+            headers.clone(),
+            Json(resume),
+        );
+        assert!(resumed.await.is_err());
+        let enabled = admin_enable(State(st.clone()), Path("disabled".into()), headers);
+        assert!(enabled.await.is_err());
+        let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
+        assert_eq!(status(&st, "paused23"), Status::Paused);
+        assert_eq!(status(&st, "disabled"), Status::Disabled);
     }
 }

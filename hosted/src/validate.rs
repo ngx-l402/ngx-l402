@@ -302,6 +302,7 @@ pub fn parse_lightning_address(addr: &str) -> Result<(String, String), Invalid> 
 #[derive(serde::Deserialize)]
 struct PayRequest {
     tag: Option<String>,
+    callback: Option<String>,
     #[serde(rename = "minSendable")]
     min_sendable: Option<i64>,
     #[serde(rename = "maxSendable")]
@@ -372,11 +373,24 @@ pub async fn lookup_lightning_address(addr: &str, cfg: &Config) -> Result<LnInfo
     if pr.tag.as_deref() != Some("payRequest") {
         return invalid("That address doesn't accept Lightning payments (no payRequest).");
     }
+    check_callback(pr.callback.as_deref().unwrap_or_default(), cfg).await?;
     Ok(LnInfo {
         address: format!("{user}@{domain}"),
         min_sats: pr.min_sendable.map(|m| (m + 999) / 1000),
         max_sats: pr.max_sendable.map(|m| m / 1000),
     })
+}
+
+/// The gateway asks this URL for every invoice, so it must be as public as the
+/// address itself. A wallet can still tell the gateway another one later.
+async fn check_callback(callback: &str, cfg: &Config) -> Result<(), Invalid> {
+    let Some(url) = Url::parse(callback).ok().filter(|u| u.scheme() == "https") else {
+        return invalid("The wallet's reply has no https:// address to get invoices from.");
+    };
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(443);
+    resolve_public(host.trim_matches(['[', ']']), port, cfg).await?;
+    Ok(())
 }
 
 /// Fail if `price_sats` is outside what the wallet accepts.
@@ -461,6 +475,27 @@ mod tests {
         assert!(lookup_lightning_address("alice@127.0.0.1", &c)
             .await
             .is_err_and(|e| e.0.contains("private or blocked")));
+    }
+
+    #[tokio::test]
+    async fn wallets_must_give_out_invoices_on_a_public_https_address() {
+        let mut c = cfg();
+        c.blocked_ips = vec!["8.8.8.8".parse().unwrap()];
+        // Addresses instead of names, so the test needs no DNS.
+        for (callback, allowed) in [
+            ("https://1.1.1.1/lnurlp/alice", true),
+            ("https://1.1.1.1:8443/lnurlp/alice?id=1", true),
+            ("https://[2606:4700:4700::1111]/lnurlp/alice", true),
+            ("http://1.1.1.1/lnurlp/alice", false),
+            ("https://10.0.0.5/lnurlp/alice", false),
+            ("https://[::1]/lnurlp/alice", false),
+            ("https://8.8.8.8/lnurlp/alice", false),
+            ("https://169.254.169.254/latest/meta-data/", false),
+            ("", false),
+        ] {
+            let got = check_callback(callback, &c).await;
+            assert_eq!(got.is_ok(), allowed, "{callback}");
+        }
     }
 
     #[test]

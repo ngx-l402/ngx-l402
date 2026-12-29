@@ -21,6 +21,7 @@ use base64::Engine;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
 use std::fmt::Write;
+use url::Url;
 
 /// The first protocol revision whose servers must validate the mirrored
 /// headers against the body.
@@ -211,6 +212,13 @@ pub fn classify(
     if !is_plain_header_text(method) || method.is_empty() {
         return reject("Mcp-Method header contains invalid characters");
     }
+    // Not a charged method as written, but an upstream that ignores case, or
+    // decodes this header as it does `Mcp-Name`, would run one.
+    let charged_method = charged.iter().any(|c| c == method);
+    let other_case = !charged_method && charged.iter().any(|c| c.eq_ignore_ascii_case(method));
+    if other_case || method.starts_with("=?") {
+        return reject("Mcp-Method header is a charged method in another spelling");
+    }
 
     let raw_name = match single("Mcp-Name", &headers.name) {
         Ok(n) => n,
@@ -227,11 +235,11 @@ pub fn classify(
         return reject(&format!("{} request without Mcp-Name header", method));
     }
 
-    if !charged.iter().any(|c| c == method) {
+    if !charged_method {
         return McpDecision::Free;
     }
     match name {
-        Some(name) => charge_or_free(method, name, tools),
+        Some(name) => charge_or_free(method, name, tools).unwrap_or_else(reject),
         // A charged method must carry a name to price and bind the token to.
         // Only reached when `charged` holds a method outside
         // `MCP_CHARGEABLE_METHODS`, which the config should refuse.
@@ -241,17 +249,54 @@ pub fn classify(
 
 /// A call to a charged method, by name: free when the name is listed `free`,
 /// charged otherwise. Decided here rather than as a price of zero: a free call
-/// then needs no Redis lookup, no token and no payment backend.
-fn charge_or_free(method: &str, name: String, tools: &[(String, McpToolPrice)]) -> McpDecision {
+/// then needs no Redis lookup, no token and no payment backend. `Err` says why
+/// the name can't be priced.
+fn charge_or_free(
+    method: &str,
+    name: String,
+    tools: &[(String, McpToolPrice)],
+) -> Result<McpDecision, &'static str> {
     if tools
         .iter()
         .any(|(n, p)| *n == name && *p == McpToolPrice::Free)
     {
-        return McpDecision::Free;
+        return Ok(McpDecision::Free);
     }
-    McpDecision::Charged {
+    Ok(McpDecision::Charged {
         method: method.to_string(),
-        name,
+        name: match method {
+            "resources/read" => resource_name(name, tools)?,
+            _ => name,
+        },
+    })
+}
+
+/// The name a resource is priced under and its token bound to. A server parses
+/// the URI, so `FILE:///a` and `file:///b/../a` read the same resource as
+/// `file:///a` and must not cost the default price instead of its own. A `free`
+/// line matches only as written: the server may not parse the URI after all.
+fn resource_name(uri: String, tools: &[(String, McpToolPrice)]) -> Result<String, &'static str> {
+    if tools.iter().any(|(n, _)| *n == uri) {
+        return Ok(uri);
+    }
+    let Ok(mut url) = Url::parse(&uri) else {
+        return Ok(uri);
+    };
+    let line = |url: &Url| {
+        let mut names = tools.iter().map(|(n, _)| n);
+        names.find(|n| Url::parse(n).is_ok_and(|listed| listed == *url))
+    };
+    if let Some(listed) = line(&url) {
+        return Ok(listed.clone());
+    }
+    let name = url.to_string();
+    // `file:///cheap#/../premium` is `cheap` to a server that drops the
+    // fragment and `premium` to one that takes it for a path, so neither the
+    // price of `cheap` nor the default is right.
+    url.set_fragment(None);
+    match line(&url) {
+        Some(_) => Err("the resource is priced without a #fragment"),
+        None => Ok(name),
     }
 }
 
@@ -464,6 +509,7 @@ fn classify_scan(
         );
     }
     charge_or_free(&method, name, tools)
+        .unwrap_or_else(|reason| bad_body(JSONRPC_INVALID_PARAMS, reason))
 }
 
 fn bad_body(code: i64, reason: &str) -> McpDecision {
@@ -1017,6 +1063,71 @@ mod tests {
     }
 
     #[test]
+    fn another_spelling_of_a_resource_is_priced_the_same() {
+        let charged = vec!["resources/read".to_string(), "tools/call".to_string()];
+        let tools = [
+            tool("file:///premium", McpToolPrice::Msat(100_000)),
+            tool("HTTPS://Example.com", McpToolPrice::Msat(100_000)),
+            tool("doc://a", McpToolPrice::Msat(1_000)),
+            tool("doc://a#2", McpToolPrice::Msat(100_000)),
+            tool("file:///free", McpToolPrice::Free),
+        ];
+        let call = |method: &str, key: &str, name: &str| {
+            let h = headers(&["2026-07-28"], &[method], &[name]);
+            let decision = classify(&h, &charged, &tools, true);
+            let body = format!(r#"{{"id":1,"method":"{method}","params":{{"{key}":"{name}"}}}}"#);
+            let from_body = classify_body(body.as_bytes(), &charged, &tools).0;
+            match decision.reject_reason() {
+                Some(reason) => assert_eq!(from_body.reject_reason(), Some(reason), "{name}"),
+                None => assert_eq!(decision, from_body, "{name}"),
+            }
+            decision
+        };
+        let charge = |method: &str, name: &str| McpDecision::Charged {
+            method: method.to_string(),
+            name: name.to_string(),
+        };
+        for (uri, name) in [
+            ("FILE:///premium", "file:///premium"),
+            ("file:///x/../premium", "file:///premium"),
+            ("file:///x/%2e%2e/premium", "file:///premium"),
+            ("DOC://a#2", "doc://a#2"),
+            // Named as the operator listed it, which is what the price is found by.
+            ("https://example.com/", "HTTPS://Example.com"),
+            // No line, so the Redis price is found under one spelling.
+            ("FILE:///other", "file:///other"),
+            ("FILE:///other#x", "file:///other#x"),
+            ("not a uri", "not a uri"),
+            ("FILE:///free", "file:///free"),
+        ] {
+            assert_eq!(
+                call("resources/read", "uri", uri),
+                charge("resources/read", name),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "file:///premium#x",
+            "file:///premium#",
+            "file:///free#/../premium",
+            "doc://a#/../premium",
+            "doc://a#3",
+        ] {
+            let decision = call("resources/read", "uri", uri);
+            assert!(matches!(decision, McpDecision::Reject(_)), "{uri}");
+        }
+        assert_eq!(
+            call("resources/read", "uri", "file:///free"),
+            McpDecision::Free
+        );
+        // A tool's name is no URI, whatever it looks like.
+        assert_eq!(
+            call("tools/call", "name", "A:b"),
+            charge("tools/call", "A:b")
+        );
+    }
+
+    #[test]
     fn only_json_in_utf8_is_classified_from_the_body() {
         for ok in [
             "application/json",
@@ -1519,11 +1630,21 @@ mod tests {
         }
     }
 
+    /// Free for the upstream to refuse, were it not that some would run it.
     #[test]
-    fn method_is_case_sensitive() {
-        // Header values are case-sensitive, so `Tools/Call` is not `tools/call`.
-        let h = headers(&["2026-07-28"], &["Tools/Call"], &["search"]);
-        assert_eq!(classify(&h, &tools_only(), &[], true), McpDecision::Free);
+    fn a_charged_method_in_another_spelling_is_refused() {
+        let call = |method| {
+            let h = headers(&["2026-07-28"], &[method], &["search"]);
+            classify(&h, &tools_only(), &[], true)
+        };
+        for method in [
+            "Tools/Call",
+            "=?base64?dG9vbHMvY2FsbA==?=",
+            "=?BASE64?dG9vbHMvY2FsbA==?=",
+        ] {
+            assert!(matches!(call(method), McpDecision::Reject(_)), "{method}");
+        }
+        assert_eq!(call("Tools/List"), McpDecision::Free);
     }
 
     #[test]

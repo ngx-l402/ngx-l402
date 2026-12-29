@@ -1,5 +1,6 @@
 target/
 grpc-server/target/
+ngx_l402_core/fuzz/target/
 .git/
 .github/
 book/

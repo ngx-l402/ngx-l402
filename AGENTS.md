@@ -46,7 +46,7 @@ cargo fmt --check
 # clippy needs NGINX_SOURCE_DIR set to a ./configure --with-compat nginx tree — see "Setup and build" above
 cargo clippy --all-targets -- -D warnings
 cargo test -p ngx_l402_core
-# machete is a third-party subcommand — install the version pinned in .github/workflows/machete.yml
+# machete is a third-party subcommand — install the version pinned in .github/workflows/lint.yml
 cargo machete
 # audit is a CI gate too — one-time install: cargo install cargo-audit --locked (as audit.yml does)
 cargo audit

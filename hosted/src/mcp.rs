@@ -20,6 +20,8 @@ const PROBE_VERSION: &str = "2025-06-18";
 /// The first version whose requests carry `Mcp-Method` and `Mcp-Name`. It has no
 /// `initialize`, so a server that speaks nothing older refuses that.
 const HEADER_VERSION: &str = "2026-07-28";
+/// How a server has to refuse a header that disagrees with the body, with a 400.
+const HEADER_MISMATCH: i64 = -32020;
 /// Sent with every request the gateway forwards.
 const SECRET_HEADER: &str = "X-L402-Gateway-Secret";
 
@@ -165,51 +167,62 @@ impl Session {
     }
 
     /// Whether the server refuses 2026-07-28 requests whose `Mcp-Method` or
-    /// `Mcp-Name` disagrees with the body. Each is asked twice, with a matching
-    /// header and with a wrong one, and only a different answer counts: a server
-    /// that refuses both just doesn't speak this version, which proves nothing.
+    /// `Mcp-Name` disagrees with the body, and only for that. Another refusal,
+    /// such as a rate limit, proves nothing.
     async fn enforces_headers(&self) -> bool {
-        let list = ("tools/list", json!({}));
-        let listed = self.ask_with_headers(&list, "tools/list", None).await;
-        let wrong = self.ask_with_headers(&list, "ping", None).await;
-        if listed != Some(Ok(())) || !matches!(wrong, Some(Err(_))) {
-            return false;
-        }
+        let id = json!(99);
+        let list = modern(&id, "tools/list", json!({}));
         // A tool that doesn't exist, so nothing runs whatever the server checks.
         let tool = "ngx-l402-header-check";
-        let call = ("tools/call", json!({ "name": tool, "arguments": {} }));
-        let unknown = self.ask_with_headers(&call, "tools/call", Some(tool)).await;
-        let wrong = self
-            .ask_with_headers(&call, "tools/call", Some("other"))
-            .await;
-        matches!(wrong, Some(Err(_))) && unknown.is_some() && unknown != wrong
+        let call = modern(&id, "tools/call", json!({ "name": tool, "arguments": {} }));
+        for (body, method, name, wrong) in [
+            (&list, "tools/list", None, false),
+            (&list, "ping", None, true),
+            (&call, "tools/call", Some(tool), false),
+            (&call, "tools/call", Some("other"), true),
+        ] {
+            let Some((status, msg)) = self.ask_with_headers(body, method, name).await else {
+                return false;
+            };
+            let refused = status == 400 && msg["error"]["code"] == HEADER_MISMATCH;
+            if refused != wrong || method == "tools/list" && msg.get("result").is_none() {
+                return false;
+            }
+        }
+        // The gateway doesn't look at these bodies, so a server that runs them
+        // as an older client's has to compare their headers too.
+        let bare = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {} });
+        let mut older = list.clone();
+        older["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(PROBE_VERSION);
+        for body in [&json!([bare]), &bare, &older] {
+            match self.ask_with_headers(body, "ping", None).await {
+                Some((400, _)) => {}
+                Some((200..=299, msg)) if msg.get("error").is_some() => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
-    /// Send a 2026-07-28 request with these MCP headers. `Err` carries the
-    /// JSON-RPC error code, if there was one. `None`: no answer.
+    /// The status and JSON-RPC message that `body` gets with these MCP headers.
     async fn ask_with_headers(
         &self,
-        (method, params): &(&str, Value),
-        header_method: &str,
-        header_name: Option<&str>,
-    ) -> Option<Result<(), Option<i64>>> {
+        body: &Value,
+        method: &str,
+        name: Option<&str>,
+    ) -> Option<(u16, Value)> {
         let mut req = self
-            .post_as(
-                &modern(&json!(99), method, params.clone()),
-                Some(HEADER_VERSION),
-            )
-            .header("Mcp-Method", header_method);
-        if let Some(n) = header_name {
+            .post_as(body, Some(HEADER_VERSION))
+            .header("Mcp-Method", method);
+        if let Some(n) = name {
             req = req.header("Mcp-Name", n);
         }
         let resp = req.send().await.ok()?;
-        let ok = resp.status().is_success();
-        let msg =
-            find_message(&read_capped(resp, MAX_BODY).await?, &json!(99)).unwrap_or(Value::Null);
-        if ok && msg.get("result").is_some() {
-            return Some(Ok(()));
-        }
-        Some(Err(msg["error"]["code"].as_i64()))
+        let status = resp.status().as_u16();
+        let reply = read_capped(resp, MAX_BODY).await?;
+        // A server that refuses the headers before it reads the body has no id.
+        let msg = find_message(&reply, &json!(99)).or_else(|| serde_json::from_slice(&reply).ok());
+        Some((status, msg.unwrap_or(Value::Null)))
     }
 
     /// One request/response. `Ok(None)` means the server answered, but not
@@ -357,7 +370,7 @@ pub async fn discover(
     let headers_enforced = s.enforces_headers().await;
     if modern_only && !headers_enforced {
         return Err(Invalid(
-            "This MCP server only speaks 2026-07-28 and answers requests whose Mcp-Method or Mcp-Name header disagrees with the body. The gateway prices calls by those headers, so your server has to refuse such requests, as the MCP spec requires.".into(),
+            "This MCP server only speaks 2026-07-28 and didn't refuse every request whose Mcp-Method or Mcp-Name header disagrees with the body. The gateway prices calls by those headers, so your server has to answer such requests with HTTP 400 and error -32020, as the MCP spec requires.".into(),
         ));
     }
 
@@ -402,13 +415,14 @@ pub enum SecretCheck {
     Unclear,
 }
 
-/// One answer from the upstream, reduced to what the secret check needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One answer from the upstream, reduced to what the secret check needs. The
+/// last one says the most about a server that gives several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Answer {
-    Accepted,
-    Refused,
-    Unreachable,
     Other,
+    Refused,
+    Accepted,
+    Unreachable,
 }
 
 fn classify_answer(status: u16, is_mcp: bool) -> Answer {
@@ -464,20 +478,39 @@ async fn check_secret_once(
     wrong: &str,
 ) -> Result<SecretCheck, Invalid> {
     let c = client(up, ip)?;
+    let post = |body: &Value| {
+        c.post(up.url())
+            .header("Accept", "application/json, text/event-stream")
+            .json(body)
+    };
+    let session = |r: &reqwest::Response| r.headers().get("mcp-session-id").cloned();
+    let end = |id| {
+        c.delete(up.url())
+            .header("Mcp-Session-Id", id)
+            .header(SECRET_HEADER, secret)
+            .send()
+    };
+    // The gateway's clients get to see their session, so it must not be enough.
+    let mut opened = None;
+    if is_mcp {
+        let r = post(&initialize()).header(SECRET_HEADER, secret).send();
+        opened = r.await.ok().as_ref().and_then(session);
+    }
     let mut answers = [Answer::Other; 3];
     for (answer, value) in answers.iter_mut().zip([None, Some(wrong), Some(secret)]) {
-        let post = |body: &Value| {
-            c.post(up.url())
-                .header("Accept", "application/json, text/event-stream")
-                .json(body)
-        };
+        // A server may ask for the secret in some of these only.
         let requests = if is_mcp {
+            let list = "tools/list";
+            let mut older = post(&json!({ "jsonrpc": "2.0", "id": 1, "method": list }));
+            if let Some(id) = &opened {
+                older = older.header("Mcp-Session-Id", id);
+            }
             vec![
                 post(&initialize()),
-                // For a server that only speaks 2026-07-28.
-                post(&modern(&json!(1), "tools/list", json!({})))
+                older,
+                post(&modern(&json!(1), list, json!({})))
                     .header("MCP-Protocol-Version", HEADER_VERSION)
-                    .header("Mcp-Method", "tools/list"),
+                    .header("Mcp-Method", list),
             ]
         } else {
             vec![c.get(up.url())]
@@ -486,21 +519,17 @@ async fn check_secret_once(
             if let Some(v) = value {
                 req = req.header(SECRET_HEADER, v);
             }
-            *answer = match req.send().await {
+            let got = match req.send().await {
                 Ok(r) => {
-                    let a = classify_answer(r.status().as_u16(), is_mcp);
-                    if let (true, Some(id)) = (is_mcp, r.headers().get("mcp-session-id")) {
-                        let mut end = c.delete(up.url()).header("Mcp-Session-Id", id);
-                        if let Some(v) = value {
-                            end = end.header(SECRET_HEADER, v);
-                        }
-                        let _ = end.send().await;
+                    if let (true, Some(id)) = (is_mcp, session(&r)) {
+                        let _ = end(id).await;
                     }
-                    a
+                    classify_answer(r.status().as_u16(), is_mcp)
                 }
                 Err(_) => Answer::Unreachable,
             };
-            if *answer != Answer::Other {
+            *answer = got.max(*answer);
+            if *answer >= Answer::Accepted {
                 break;
             }
         }
@@ -508,12 +537,20 @@ async fn check_secret_once(
             break;
         }
     }
+    if let Some(id) = opened {
+        let _ = end(id).await;
+    }
     Ok(judge(answers[0], answers[1], answers[2]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn finds_reply_in_json_and_sse() {
@@ -570,29 +607,49 @@ mod tests {
         assert_eq!(judge(Refused, Refused, Other), SecretCheck::Unclear);
     }
 
+    /// Runs a server on localhost that gives `answer` to every request.
+    async fn serve<R: IntoResponse + 'static>(
+        answer: impl Fn(HeaderMap, Value) -> R + Clone + Send + Sync + 'static,
+    ) -> (Upstream, IpAddr) {
+        let app = axum::Router::new().fallback(|h: HeaderMap, body: Bytes| async move {
+            answer(h, serde_json::from_slice(&body).unwrap_or(Value::Null))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let up = Upstream {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: "/mcp".into(),
+        };
+        (up, addr.ip())
+    }
+
+    fn header(h: &HeaderMap, name: &str) -> Value {
+        json!(h.get(name).map(|v| v.to_str().unwrap()))
+    }
+
+    /// Whether the MCP headers say something else than the body.
+    fn mismatch(h: &HeaderMap, msg: &Value) -> bool {
+        header(h, "mcp-method") != msg["method"] || header(h, "mcp-name") != msg["params"]["name"]
+    }
+
     #[tokio::test]
     async fn servers_without_initialize_work() {
-        use axum::http::{HeaderMap, StatusCode};
-        use axum::Json;
-
-        /// Speaks only 2026-07-28, and only with the gateway secret.
-        async fn server(h: HeaderMap, Json(msg): Json<Value>) -> (StatusCode, Json<Value>) {
-            let header = |k: &str| json!(h.get(k).map(|v| v.to_str().unwrap()));
+        // Speaks only 2026-07-28, and only with the gateway secret.
+        let (up, ip) = serve(|h, msg| {
             let reply = |status, mut r: Value| {
                 r["id"] = msg["id"].clone();
                 (status, Json(r))
             };
-            if header(SECRET_HEADER) != "right" {
+            if header(&h, SECRET_HEADER) != "right" {
                 return reply(StatusCode::UNAUTHORIZED, json!({}));
             }
-            if header("mcp-protocol-version") != HEADER_VERSION
-                || header("mcp-method") != msg["method"]
-                || header("mcp-name") != msg["params"]["name"]
-            {
-                return reply(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": { "code": -32020 } }),
-                );
+            let version = &msg["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"];
+            if header(&h, "mcp-protocol-version") != *version || mismatch(&h, &msg) {
+                let error = json!({ "error": { "code": HEADER_MISMATCH } });
+                return reply(StatusCode::BAD_REQUEST, error);
             }
             if msg["method"] != "tools/list" {
                 return reply(StatusCode::OK, json!({ "error": { "code": -32602 } }));
@@ -604,57 +661,115 @@ mod tests {
                 json!({ "tools": [{ "name": "weather" }], "nextCursor": "2", "_meta": info })
             };
             reply(StatusCode::OK, json!({ "result": result }))
-        }
+        })
+        .await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().route("/mcp", axum::routing::post(server));
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let up = Upstream {
-            scheme: "http".into(),
-            host: "127.0.0.1".into(),
-            port: addr.port(),
-            path: "/mcp".into(),
-        };
-
-        let found = discover(&up, addr.ip(), Some("right"))
-            .await
-            .unwrap()
-            .unwrap();
+        let found = discover(&up, ip, Some("right")).await.unwrap().unwrap();
         assert_eq!(found.server_name, "Shop");
         let tools: Vec<_> = found.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tools, ["weather", "news"]);
         assert!(found.headers_enforced);
-        let check = check_secret(&up, addr.ip(), true, "right", "wrong").await;
+        let check = check_secret(&up, ip, true, "right", "wrong").await;
         assert_eq!(check.unwrap(), SecretCheck::Enforced);
+    }
+
+    /// Servers that also speak older versions, and `ignores` the headers of some
+    /// bodies because it takes them for an older client's.
+    #[tokio::test]
+    async fn headers_have_to_be_checked_for_every_body() {
+        type Ignores = fn(&Value) -> bool;
+        const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+        let ignores: [(Ignores, bool); 5] = [
+            (|_| false, true),
+            (|_| true, false),
+            (|body| body.is_array(), false),
+            (
+                |body| body["method"].is_string() && body["params"]["_meta"].is_null(),
+                false,
+            ),
+            (
+                |body| body["params"]["_meta"][VERSION] == PROBE_VERSION,
+                false,
+            ),
+        ];
+        for (i, (ignores, enforced)) in ignores.into_iter().enumerate() {
+            let (up, ip) = serve(move |h, body| {
+                let msg = body.get(0).unwrap_or(&body);
+                let modern = header(&h, "mcp-protocol-version") == HEADER_VERSION;
+                if modern && !ignores(&body) && mismatch(&h, msg) {
+                    let error = json!({ "id": 99, "error": { "code": HEADER_MISMATCH } });
+                    return (StatusCode::BAD_REQUEST, Json(error));
+                }
+                let result = json!({ "protocolVersion": PROBE_VERSION, "tools": [] });
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": msg["id"], "result": result })),
+                )
+            })
+            .await;
+            let found = discover(&up, ip, None).await.unwrap().unwrap();
+            assert_eq!(found.headers_enforced, enforced, "server {i}");
+        }
+    }
+
+    /// Our requests with a wrong header are refused, but not for the header.
+    #[tokio::test]
+    async fn a_rate_limit_is_not_a_header_check() {
+        let (up, ip) = serve(|h, msg| {
+            let modern = header(&h, "mcp-protocol-version") == HEADER_VERSION;
+            let result = json!({ "protocolVersion": PROBE_VERSION, "tools": [] });
+            if modern && mismatch(&h, &msg) {
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({})))
+            } else {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": msg["id"], "result": result })),
+                )
+            }
+        })
+        .await;
+        let found = discover(&up, ip, None).await.unwrap().unwrap();
+        assert!(!found.headers_enforced);
+    }
+
+    /// The gateway passes the session that `initialize` opens on to the client,
+    /// and a 2026-07-28 client doesn't send `initialize` at all.
+    #[tokio::test]
+    async fn the_secret_has_to_be_asked_for_in_every_request() {
+        // (Needs a session, asks for the secret in every request)
+        for (stateful, always) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (up, ip) = serve(move |h, msg| {
+                let starts = msg["method"] == "initialize";
+                let status = if (starts || always) && header(&h, SECRET_HEADER) != "right" {
+                    StatusCode::UNAUTHORIZED
+                } else if stateful && !starts && header(&h, "mcp-session-id") != "1" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                };
+                (status, [("mcp-session-id", "1")])
+            })
+            .await;
+            let check = check_secret(&up, ip, true, "right", "wrong").await.unwrap();
+            assert_eq!(
+                check == SecretCheck::Enforced,
+                always,
+                "stateful: {stateful}"
+            );
+        }
     }
 
     /// A server that never looks at the secret, and whose 403 is a rate limit
     /// that resets during the check.
     #[tokio::test]
     async fn a_rate_limit_that_resets_is_not_a_secret_check() {
-        use axum::http::StatusCode;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         static HITS: AtomicUsize = AtomicUsize::new(0);
-        async fn server() -> StatusCode {
-            match HITS.fetch_add(1, Ordering::SeqCst) {
-                0 | 1 => StatusCode::FORBIDDEN,
-                _ => StatusCode::OK,
-            }
-        }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().route("/", axum::routing::get(server));
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        let up = Upstream {
-            scheme: "http".into(),
-            host: "127.0.0.1".into(),
-            port: addr.port(),
-            path: "/".into(),
-        };
-
-        let check = check_secret(&up, addr.ip(), false, "right", "wrong").await;
+        let (up, ip) = serve(|_, _| match HITS.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => StatusCode::FORBIDDEN,
+            _ => StatusCode::OK,
+        })
+        .await;
+        let check = check_secret(&up, ip, false, "right", "wrong").await;
         assert_eq!(check.unwrap(), SecretCheck::Open);
     }
 

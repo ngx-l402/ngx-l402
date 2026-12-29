@@ -248,6 +248,8 @@ read -r status body < <(post /mcp "$V" 'Mcp-Method: tools/call' 'Mcp-Name: =?bas
 check "$(jq -r '.error.data.amount_msat' <<<"$body")" 5000 "an encoded name is decoded before pricing"
 read -r status body < <(post /mcp-resources "$V" 'Mcp-Method: resources/read' 'Mcp-Name: FILE:///a/../premium')
 check "$(jq -r '.error.data.amount_msat' <<<"$body")" 5000 "another spelling of a resource's URI costs the same"
+read -r status _ < <(post /mcp-resources "$V" 'Mcp-Method: resources/read' 'Mcp-Name: file:///premium#/../x')
+check "$status" 400 "a fragment that isn't priced is refused"
 
 echo "Free tools:"
 read -r status _ < <(post /mcp "$V" 'Mcp-Method: tools/call' 'Mcp-Name: ping')

@@ -84,6 +84,7 @@ So header-based pricing is only as strong as the upstream's validation:
 | `tools/call`, `resources/read` or `prompts/get` without `Mcp-Name` | `400` |
 | A duplicated `Mcp-Method`, `Mcp-Name` or `MCP-Protocol-Version` | `400` |
 | An `Mcp-Name` that is malformed, doesn't decode, or decodes to control characters | `400` |
+| `resources/read` of `file:///a#x` when only `file:///a` has a line: servers disagree on whether that is the same resource | `400` |
 
 With `l402_mcp_legacy on;`, a request with no `MCP-Protocol-Version`, or one
 older than `2026-07-28`, is handled by its body instead of the rows above; see
@@ -116,7 +117,7 @@ which is checked before the `405`.
 | Directive | Meaning |
 |---|---|
 | `l402_mcp on\|off;` | Price per tool. Needs `l402 on;` for the location, set there or inherited — nginx refuses to start otherwise. |
-| `l402_mcp_tool <name> <msat>\|free;` | One tool's price, or `free` to let it pass unpaid. Repeat per tool; the name is compared exactly with the decoded `Mcp-Name`, except that a resource's URI is compared as a URL: `FILE:///a` and `file:///a#x` cost what `file:///a` does. |
+| `l402_mcp_tool <name> <msat>\|free;` | One tool's price, or `free` to let it pass unpaid. Repeat per tool; the name is compared exactly with the decoded `Mcp-Name`, except that a resource's URI is compared as a URL: `FILE:///a` costs what `file:///a` does. |
 | `l402_mcp_charge <method>...;` | Methods that cost money. Default `tools/call`. Also accepts `resources/read` (priced by URI) and `prompts/get`, the other methods that carry an `Mcp-Name`. |
 | `l402_mcp_upstream_validates on\|off;` | Declares that the upstream rejects a request whose `Mcp-Method` / `Mcp-Name` disagree with its body. Required by `l402_mcp on`. |
 | `l402_mcp_legacy on\|off;` | Also serve clients on protocol versions before 2026-07-28, by reading the method and the tool from the request body. Default `off`. See [Older clients](#older-clients). |
@@ -145,7 +146,7 @@ SET "mcp-tool:/mcp:get%20weather" 2000     # tool "get weather"
 ```
 
 A resource goes by the URI in its `l402_mcp_tool` line, or without a line by the
-normal form of the URI without its fragment (`file:///a`, not `FILE:///b/../a#x`).
+normal form of the URI (`file:///a`, not `FILE:///b/../a`).
 A server can accept spellings a URL parser doesn't know, such as a template that
 decodes `%61`, so where `resources/read` is charged make the default price the
 highest one.
@@ -299,7 +300,7 @@ a guess:
 | A control character (`\u0000` included) in `method` or in a key of the request object or of `params` | `-32600` |
 | A `method` that matches a charged method only when letter case is ignored, such as `Tools/Call` | `-32600` |
 | A `method` that is not ASCII, such as `tool\u017f/call` (U+017F folds to `s`) | `-32600` |
-| A charged call whose `params` isn't an object, or whose name isn't a non-empty string | `-32602` |
+| A charged call whose `params` isn't an object, whose name isn't a non-empty string, or whose resource has a `#x` without a price, as above | `-32602` |
 
 These limits apply to the request object and to `params` of a charged call.
 What a tool receives in `arguments` is not inspected, beyond the whole body

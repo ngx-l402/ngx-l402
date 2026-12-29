@@ -34,9 +34,11 @@ pub struct Config {
     pub max_apis: i64,
     /// New APIs one client IP may create per hour.
     pub signups_per_ip_per_hour: usize,
-    /// Write requests (edit, pause, delete) one client IP may make per hour.
+    /// Write requests (edit, pause, delete) one client IP may make per hour, and
+    /// one API's owner from anywhere.
     pub writes_per_ip_per_hour: usize,
-    /// Live form checks (API URL, Lightning address) one client IP may make per hour.
+    /// Live form checks (API URL, Lightning address) one client IP may make per
+    /// hour, and checks of one API's server.
     pub checks_per_ip_per_hour: usize,
     /// The same two limits for all clients together.
     pub signups_per_hour: usize,

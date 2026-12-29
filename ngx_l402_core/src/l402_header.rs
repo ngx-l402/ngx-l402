@@ -1,5 +1,5 @@
-//! Parsing of the L402 `WWW-Authenticate` header value, and of the scheme a
-//! request's `Authorization` header carries.
+//! Parsing of the L402 `WWW-Authenticate` header value, of the scheme a
+//! request's `Authorization` header carries, and of a macaroon's identifier.
 
 /// Whether an `Authorization` value carries an L402 credential. A request
 /// authenticating for something else, such as a Blossom client's BUD-02
@@ -36,6 +36,21 @@ pub fn parse_l402_header_value(header: &str) -> Option<(String, String)> {
         .next()?
         .to_string();
     Some((mac, inv))
+}
+
+/// The payment hash in the identifier of an L402 macaroon.
+///
+/// The [L402 spec] puts a version and a random token id around it. Macaroons
+/// minted by l402_middleware before 2.4.0 have only the hash there, and those
+/// stay valid.
+///
+/// [L402 spec]: https://github.com/lightninglabs/L402/blob/master/macaroon-spec.md
+pub fn payment_hash_from_identifier(identifier: &[u8]) -> Option<&[u8]> {
+    match identifier {
+        [0, 0, rest @ ..] if rest.len() == 64 => rest.get(..32),
+        hash if hash.len() == 32 => Some(hash),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +134,24 @@ mod tests {
             parse_l402_header_value(r#"L402 macaroon="m1", invoice="i1", extra="x""#).unwrap();
         assert_eq!(mac, "m1");
         assert_eq!(inv, "i1");
+    }
+
+    #[test]
+    fn the_payment_hash_is_found_in_old_and_new_identifiers() {
+        // The zeros in front are the hash's own here, not the spec's version.
+        let mut hash = [7; 32];
+        hash[..2].fill(0);
+        let token_id = [9; 32];
+        let spec = [&[0, 0], &hash[..], &token_id].concat();
+        assert_eq!(payment_hash_from_identifier(&spec), Some(&hash[..]));
+        assert_eq!(payment_hash_from_identifier(&hash), Some(&hash[..]));
+    }
+
+    #[test]
+    fn another_identifier_has_no_payment_hash() {
+        let later_version = [&[0, 1], &[7; 64][..]].concat();
+        for identifier in [&later_version[..], &later_version[1..], &[0; 34], &[]] {
+            assert_eq!(payment_hash_from_identifier(identifier), None);
+        }
     }
 }

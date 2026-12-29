@@ -157,9 +157,13 @@ fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
 }
 
 fn rate_limit(st: &AppState, ip: IpAddr, bucket: &'static str, max: usize) -> ApiResult<()> {
+    limit(st, client_key(ip).to_string(), bucket, max)
+}
+
+fn limit(st: &AppState, who: String, bucket: &'static str, max: usize) -> ApiResult<()> {
     if st
         .limiter
-        .check(client_key(ip), bucket, max, Duration::from_secs(3600))
+        .check(who, bucket, max, Duration::from_secs(3600))
     {
         Ok(())
     } else {
@@ -257,6 +261,16 @@ fn not_disabled(api: &ApiRecord) -> ApiResult<()> {
 /// A limit for all clients together, so many addresses don't add up to more.
 fn rate_limit_everyone(st: &AppState, bucket: &'static str, max: usize) -> ApiResult<()> {
     rate_limit(st, EVERYONE, bucket, max)
+}
+
+/// The same for one API. Only after `authorize`, or anyone could use it up.
+fn rate_limit_api(
+    st: &AppState,
+    api: &ApiRecord,
+    bucket: &'static str,
+    max: usize,
+) -> ApiResult<()> {
+    limit(st, api.slug.clone(), bucket, max)
 }
 
 /// Load an API and check its manage token.
@@ -592,6 +606,7 @@ async fn update_api(
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "write", st.cfg.writes_per_ip_per_hour)?;
     let old = authorize(&st, &slug, &headers)?;
+    rate_limit_api(&st, &old, "write", st.cfg.writes_per_ip_per_hour)?;
     not_disabled(&old)?;
 
     // Checks that use the network come first, against the record as it is now.
@@ -804,6 +819,7 @@ async fn verify(
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
     let checked = authorize(&st, &slug, &headers)?;
+    rate_limit_api(&st, &checked, "check", st.cfg.checks_per_ip_per_hour)?;
     let up = nginx::upstream_of(&checked, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned: IpAddr = checked.pinned_ip.parse().map_err(|_| ApiError::Internal)?;
     let result = secret_check(&up, pinned, &checked).await?;
@@ -840,6 +856,7 @@ async fn read_tools(
     let ip = client_ip(&st, &headers, peer);
     rate_limit(&st, ip, "check", st.cfg.checks_per_ip_per_hour)?;
     let api = authorize(&st, &slug, &headers)?;
+    rate_limit_api(&st, &api, "check", st.cfg.checks_per_ip_per_hour)?;
     let up = nginx::upstream_of(&api, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned: IpAddr = api.pinned_ip.parse().map_err(|_| ApiError::Internal)?;
     mcp::discover(&up, pinned, Some(&api.origin_secret))

@@ -88,4 +88,5 @@ invoice behind the scenes.
 demos, scope the macaroon to send-only if you can, and never commit the value.
 
 The model decides when to buy, so `L402_MAX_SATS` (default 1000) caps what one
-call can cost. It does not cap how many calls it makes; the node's balance does.
+call can cost, routing fee included. It does not cap how many calls it makes; the
+node's balance does.

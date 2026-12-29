@@ -21,8 +21,11 @@ Payers (how step 3 happens):
 Usage:
     python agent.py --gateway http://localhost:8000 --path /protected
     python agent.py --gateway https://api.example.com --discover \
-        --payer lnd-rest --lnd-rest-url https://127.0.0.1:8080 \
-        --lnd-macaroon-hex $(xxd -ps -c2000 admin.macaroon) --lnd-no-verify
+        --payer lnd-rest --lnd-rest-url https://127.0.0.1:8080 --lnd-no-verify
+
+    with the node's macaroon in LND_MACAROON_HEX, since other users of the
+    machine can read a command line:
+    export LND_MACAROON_HEX=$(xxd -ps -c2000 admin.macaroon)
 
 Only dependency: requests  (pip install -r requirements.txt)
 """
@@ -30,6 +33,7 @@ Only dependency: requests  (pip install -r requirements.txt)
 import argparse
 import base64
 import json
+import os
 import re
 import sys
 
@@ -117,17 +121,20 @@ def pay_manual(invoice):
     return preimage.lower()
 
 
-def pay_lnd_rest(invoice, lnd_rest_url, macaroon_hex, verify_tls):
+def pay_lnd_rest(invoice, max_fee_sats, lnd_rest_url, macaroon_hex, verify_tls):
     """Pay autonomously via an LND REST node you control.
 
-    POST /v1/channels/transactions  {"payment_request": "<bolt11>"}
+    POST /v1/channels/transactions  {"payment_request": "<bolt11>", "fee_limit": {...}}
     -> {"payment_preimage": "<base64>", "payment_error": ""}
     The macaroon needs send permission (admin.macaroon works).
     """
     resp = requests.post(
         f"{lnd_rest_url.rstrip('/')}/v1/channels/transactions",
         headers={"Grpc-Metadata-macaroon": macaroon_hex},
-        json={"payment_request": invoice},
+        json={
+            "payment_request": invoice,
+            "fee_limit": {"fixed_msat": str(int(max_fee_sats * 1000))},
+        },
         verify=verify_tls,
         timeout=60,
     )
@@ -149,7 +156,7 @@ def discover(session, gateway):
     url = f"{gateway.rstrip('/')}/.well-known/l402-services"
     info(f"GET {url}")
     try:
-        resp = session.get(url, timeout=15)
+        resp = session.get(url, timeout=15, allow_redirects=False)
     except requests.RequestException as exc:
         warn(f"no manifest ({exc}); continuing without discovery")
         return None
@@ -181,7 +188,8 @@ def run(args):
 
     step(2, "Request the protected route (no payment yet)")
     info(f"GET {target}")
-    resp = session.get(target, timeout=15)
+    # A redirect could lead to another host, and its invoice would be paid.
+    resp = session.get(target, timeout=15, allow_redirects=False)
     if resp.status_code == 200:
         ok("already 200 OK — this route is not paywalled")
         print(resp.text)
@@ -201,15 +209,17 @@ def run(args):
         preimage = pay_manual(invoice)
     elif args.payer == "lnd-rest":
         if not (args.lnd_rest_url and args.lnd_macaroon_hex):
-            warn("--payer lnd-rest needs --lnd-rest-url and --lnd-macaroon-hex")
+            warn("--payer lnd-rest needs --lnd-rest-url and LND_MACAROON_HEX")
             return 2
         # Nobody looks at the amount before the node pays it.
         price = invoice_sats(invoice)
         if price > args.max_sats:
             warn(f"not paid: the invoice asks for {price:,.0f} sats, --max-sats is {args.max_sats}")
             return 1
+        # LND's own default for the routing fee, kept within the cap.
+        fee = min(price if price <= 1000 else price * 0.05, args.max_sats - price)
         preimage = pay_lnd_rest(
-            invoice, args.lnd_rest_url, args.lnd_macaroon_hex, not args.lnd_no_verify
+            invoice, fee, args.lnd_rest_url, args.lnd_macaroon_hex, not args.lnd_no_verify
         )
         ok(f"paid — preimage {preimage[:24]}…")
 
@@ -220,7 +230,7 @@ def run(args):
     step(4, "Retry with proof of payment")
     headers = {"Authorization": auth_header(macaroon, retry_preimage)}
     info(f"Authorization: {headers['Authorization'][:48]}…")
-    resp = session.get(target, headers=headers, timeout=30)
+    resp = session.get(target, headers=headers, timeout=30, allow_redirects=False)
     if resp.status_code != 200:
         warn(f"expected 200, got {resp.status_code}: {resp.text[:200]}")
         return 1
@@ -244,11 +254,13 @@ def main():
     p.add_argument("--payer", choices=["manual", "lnd-rest"], default="manual",
                    help="how to pay the invoice")
     p.add_argument("--max-sats", type=int, default=1000,
-                   help="most that --payer lnd-rest pays for the call (default: 1000)")
+                   help="most that --payer lnd-rest pays for the call, routing fee "
+                        "included (default: 1000)")
     p.add_argument("--auto-detect", action="store_true",
                    help="retry with macaroon only (gateway has l402_auto_detect_payment on)")
     p.add_argument("--lnd-rest-url", help="LND REST endpoint, e.g. https://127.0.0.1:8080")
-    p.add_argument("--lnd-macaroon-hex", help="hex-encoded macaroon with send permission")
+    p.add_argument("--lnd-macaroon-hex", default=os.environ.get("LND_MACAROON_HEX"),
+                   help="hex-encoded macaroon with send permission (default: $LND_MACAROON_HEX)")
     p.add_argument("--lnd-no-verify", action="store_true",
                    help="skip TLS verification (self-signed regtest certs)")
     args = p.parse_args()

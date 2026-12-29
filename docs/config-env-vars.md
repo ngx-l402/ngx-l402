@@ -449,8 +449,12 @@ location = /upload {
 A download has no body, so `l402_size_from` asks the upstream: the size is the
 `Content-Length` of `HEAD <url><path>`, with the request's normalized path
 (`$uri`). A `404` costs the floor. Another status, no `Content-Length`, or no
-answer within 5 seconds is a `503`. Proxy that same `$uri`, so the size is the
-size of what is served:
+answer within 5 seconds is a `503`. A path that needs percent-encoding, such as
+one with a `?`, a space or an accented letter in it, is a `400`: nginx sends
+`$uri` decoded, so the upstream could read another path. So is one that a
+`rewrite` left without its leading `/` or with a `..`.
+
+Proxy that same `$uri`, so the size is the size of what is served:
 
 ```nginx
 upstream blob_store { server store:3000; }

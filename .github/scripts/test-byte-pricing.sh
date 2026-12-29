@@ -35,6 +35,14 @@ http {
             l402_macaroon_timeout 300;
             l402_exempt_methods HEAD;
         }
+        location /trial/ {
+            l402 on;
+            l402_dry_run on;
+            l402_amount_msat_default 1000;
+            l402_amount_msat_per_mib 10000;
+            l402_size_from http://127.0.0.1:8006;
+            alias /tmp/bytes/blob/;
+        }
         location = /upload {
             l402 on;
             l402_amount_msat_default 1000;
@@ -45,11 +53,13 @@ http {
         }
         location @stored { return 201; }
         location = /manifest { l402_manifest; }
+        location = /metrics { l402_metrics; }
     }
 }'
 docker exec "$container" sh -c 'mkdir -p /tmp/bytes/blob &&
     head -c 1024 /dev/zero > /tmp/bytes/blob/small &&
-    head -c 3145728 /dev/zero > /tmp/bytes/blob/big'
+    head -c 3145728 /dev/zero > /tmp/bytes/blob/big &&
+    cp /tmp/bytes/blob/big "/tmp/bytes/blob/big[1]"'
 printf '%s\n' "$conf" | docker exec -i "$container" sh -c 'cat > /tmp/bytes.conf'
 docker exec redis redis-cli flushall >/dev/null
 # Cashu off: a second instance must not open the main instance's wallet.
@@ -62,6 +72,8 @@ curl_in() {
 }
 
 status_of() { curl_in -o /dev/null -w '%{http_code}' "$@"; }
+
+requests_total() { curl_in "$B/metrics" | awk '$1 == "l402_requests_total" { print $2 }'; }
 
 # request <curl args>... — prints "<status> <macaroon> <invoice>", the last two
 # from a 402's challenge, else "-".
@@ -125,8 +137,16 @@ check "$(msat "$inv")" 30000 "the 3 MiB file costs 3 x 10000 msat"
 big="L402 $mac:$(pay "$inv")"
 check "$(status_of -H "Authorization: $big" "$B/blob/big")" 200 "the dearer token opens it"
 check "$(status_of -H "Authorization: $big" "$B/blob/small")" 200 "and the cheaper file"
+read -r status mac inv < <(request --globoff "$B/blob/big[1]")
+check "$(msat "$inv")" 30000 "brackets in a file name change nothing"
 read -r status mac inv < <(request "$B/blob/missing")
 check "$(msat "$inv")" 1000 "a file upstream doesn't have costs the floor"
+# Proxied as $uri, this is a request for /blob/big.
+before=$(requests_total)
+check "$(status_of "$B/blob/big%3Fx")" 400 "a path the upstream would read as another is refused"
+check "$(($(requests_total) - before))" 1 "counted"
+check "$(curl_in -o /dev/null -D - "$B/trial/big%3Fx" | grep -ci '^x-l402-dry-run: 1')" 1 \
+    "and reported by a dry run"
 
 echo "Uploads, priced by the body:"
 read -r status mac inv < <(upload 1024)

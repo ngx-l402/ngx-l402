@@ -105,7 +105,7 @@ Fields:
 | `backend` | LN backend type snapshot: `LND`, `LNURL`, `NWC`, `CLN`, `BOLT12`, `ECLAIR`. |
 | `client_ip` | The connection's source address. Proxy headers are not trusted; configure nginx's realip module to substitute the real client address. |
 | `auth_state` | `missing`, `valid`, or `invalid`. |
-| `would_return` | HTTP status enforce mode *would* have used (`200`, `401`, `402`). |
+| `would_return` | HTTP status enforce mode *would* have used (`200`, `401`, `402`, or `400`, `411` or `503` for a request that can't be priced by size). |
 | `rate_limited` | `true` when `l402_invoice_rate_limit` would have produced a `429` — challenge synthesis was skipped to protect the LN backend. |
 
 Pipe into `jq` to see a live firehose:
@@ -171,7 +171,7 @@ counters, which under-report by roughly a factor of `worker_processes`.)
 | `l402_invoices_generated_total` | Lightning invoices successfully generated for L402 challenges (enforce mode only). |
 | `l402_invoices_generation_errors_total` | Failures generating a Lightning invoice during challenge synthesis (returns `500`). |
 | `l402_dry_run_requests_total` | Requests handled in shadow mode. |
-| `l402_dry_run_would_block_total` | Shadow-mode requests that *would* have been blocked (`401` or `402`). |
+| `l402_dry_run_would_block_total` | Shadow-mode requests that *would* have been blocked (any `4xx`, mostly `401` or `402`). |
 | `l402_dry_run_would_allow_total` | Shadow-mode requests that *would* have been allowed (`200`). |
 | `l402_dry_run_rate_limited_total` | Shadow-mode requests that would have hit `l402_invoice_rate_limit` — challenge synthesis was skipped. |
 | `l402_dry_run_challenge_errors_total` | Shadow-mode requests where challenge synthesis failed (e.g. LN backend unreachable). |

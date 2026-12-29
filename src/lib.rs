@@ -2744,7 +2744,8 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         let size_url = conf
             .size_from
             .as_deref()
-            .map(|base| ngx_l402_core::size_url(base, r.uri.as_bytes()));
+            .map(|base| ngx_l402_core::size_url(base, r.uri.as_bytes()).ok_or(400))
+            .transpose();
         let content_length = r.headers_in.content_length_n;
         let x_lightning = conf.x_lightning.unwrap_or(false);
 
@@ -3135,10 +3136,13 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         )
     };
 
+    metrics::inc(metrics::Metric::RequestsTotal);
+
     // The price found so far is the floor. A refused X-Lightning proof is
     // answered without a price, so it isn't sized.
+    let mut unpriced = None;
     if let (Some(rate), None) = (amount_msat_per_mib, x_lightning_refusal) {
-        match request_bytes(size_url.as_deref(), content_length) {
+        match size_url.and_then(|url| request_bytes(url.as_deref(), content_length)) {
             Ok(bytes) => {
                 let priced = ngx_l402_core::size_price_msat(bytes, rate, final_amount);
                 if priced > final_amount {
@@ -3152,11 +3156,11 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                     "L402 request can't be priced by size; answering {}",
                     status
                 );
-                // Shadow mode never blocks.
-                if dry_run {
-                    return NGX_DECLINED as isize;
+                if !dry_run {
+                    return status;
                 }
-                return status;
+                // Shadow mode never blocks, only reports it below.
+                unpriced = Some(status);
             }
         }
     }
@@ -3164,11 +3168,10 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         caveats.push(ngx_l402_core::amount_caveat(final_amount));
     }
 
-    metrics::inc(metrics::Metric::RequestsTotal);
     let auth_present = auth_header.is_some() || x_lightning_refusal.is_some();
     let auth_start = Instant::now();
-    let result = match x_lightning_refusal {
-        Some((status, _)) => status,
+    let result = match unpriced.or(x_lightning_refusal.map(|(status, _)| status)) {
+        Some(status) => status,
         None => l402_access_handler(
             auth_header,
             uri,
@@ -3199,8 +3202,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
             })
         }
         // A refused X-Cashu token is a failed BUD-07 proof too, 400 even where
-        // the Cashu check said 401. Our own failure has no reason.
-        _ if from_x_cashu => LAST_CASHU_REASON.with(|r| r.take()),
+        // the Cashu check said 401. Our own failure has no reason. A request
+        // that can't be priced skipped that check, so the reason is an older one's.
+        _ if from_x_cashu && unpriced.is_none() => LAST_CASHU_REASON.with(|r| r.take()),
         _ => None,
     };
     let result = if x_reason.is_some() { 400 } else { result };
@@ -4444,7 +4448,7 @@ fn handle_dry_run_passthrough(
 
     match would_return {
         200 => metrics::inc(metrics::Metric::DryRunWouldAllowTotal),
-        400..=402 => metrics::inc(metrics::Metric::DryRunWouldBlockTotal),
+        400..=499 => metrics::inc(metrics::Metric::DryRunWouldBlockTotal),
         _ => {}
     }
     if rate_limited {

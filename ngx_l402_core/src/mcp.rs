@@ -212,6 +212,13 @@ pub fn classify(
     if !is_plain_header_text(method) || method.is_empty() {
         return reject("Mcp-Method header contains invalid characters");
     }
+    // Not a charged method as written, but an upstream that ignores case, or
+    // decodes this header as it does `Mcp-Name`, would run one.
+    let charged_method = charged.iter().any(|c| c == method);
+    let other_case = !charged_method && charged.iter().any(|c| c.eq_ignore_ascii_case(method));
+    if other_case || method.starts_with("=?") {
+        return reject("Mcp-Method header is a charged method in another spelling");
+    }
 
     let raw_name = match single("Mcp-Name", &headers.name) {
         Ok(n) => n,
@@ -228,7 +235,7 @@ pub fn classify(
         return reject(&format!("{} request without Mcp-Name header", method));
     }
 
-    if !charged.iter().any(|c| c == method) {
+    if !charged_method {
         return McpDecision::Free;
     }
     match name {
@@ -260,23 +267,27 @@ fn charge_or_free(method: &str, name: String, tools: &[(String, McpToolPrice)]) 
 }
 
 /// The name a resource is priced under and its token bound to. A server parses
-/// the URI, so `FILE:///a` and `file:///b/../a` read the same resource as
-/// `file:///a` and must not cost the default price instead of its own. A `free`
-/// line matches only as written: the server may not parse the URI after all.
+/// the URI, so `FILE:///a`, `file:///b/../a` and `file:///a#x` read the same
+/// resource as `file:///a` and must not cost the default price instead of its
+/// own. A `free` line matches only as written: the server may not parse the URI
+/// after all.
 fn resource_name(uri: String, tools: &[(String, McpToolPrice)]) -> String {
     if tools.iter().any(|(n, _)| *n == uri) {
         return uri;
     }
-    let Ok(url) = Url::parse(&uri) else {
+    let Ok(mut url) = Url::parse(&uri) else {
         return uri;
     };
-    match tools
-        .iter()
-        .find(|(n, _)| Url::parse(n).is_ok_and(|listed| listed == url))
-    {
-        Some((listed, _)) => listed.clone(),
-        None => url.into(),
+    let line = |url: &Url| {
+        let mut names = tools.iter().map(|(n, _)| n);
+        names.find(|n| Url::parse(n).is_ok_and(|listed| listed == *url))
+    };
+    // A line can name a fragment too, so look for that first.
+    if let Some(listed) = line(&url) {
+        return listed.clone();
     }
+    url.set_fragment(None);
+    line(&url).cloned().unwrap_or_else(|| url.into())
 }
 
 /// Where a request's method and tool are read from on a location that also
@@ -1046,6 +1057,8 @@ mod tests {
         let tools = [
             tool("file:///premium", McpToolPrice::Msat(100_000)),
             tool("HTTPS://Example.com", McpToolPrice::Msat(100_000)),
+            tool("doc://a", McpToolPrice::Msat(1_000)),
+            tool("doc://a#2", McpToolPrice::Msat(100_000)),
             tool("file:///free", McpToolPrice::Free),
         ];
         let call = |method: &str, key: &str, name: &str| {
@@ -1064,10 +1077,14 @@ mod tests {
             ("FILE:///premium", "file:///premium"),
             ("file:///x/../premium", "file:///premium"),
             ("file:///x/%2e%2e/premium", "file:///premium"),
+            ("file:///premium#x", "file:///premium"),
+            ("DOC://a#2", "doc://a#2"),
+            ("doc://a#3", "doc://a"),
             // Named as the operator listed it, which is what the price is found by.
             ("https://example.com/", "HTTPS://Example.com"),
             // No line, so the Redis price is found under one spelling.
             ("FILE:///other", "file:///other"),
+            ("file:///other#x", "file:///other"),
             ("not a uri", "not a uri"),
             ("FILE:///free", "file:///free"),
         ] {
@@ -1591,11 +1608,21 @@ mod tests {
         }
     }
 
+    /// Free for the upstream to refuse, were it not that some would run it.
     #[test]
-    fn method_is_case_sensitive() {
-        // Header values are case-sensitive, so `Tools/Call` is not `tools/call`.
-        let h = headers(&["2026-07-28"], &["Tools/Call"], &["search"]);
-        assert_eq!(classify(&h, &tools_only(), &[], true), McpDecision::Free);
+    fn a_charged_method_in_another_spelling_is_refused() {
+        let call = |method| {
+            let h = headers(&["2026-07-28"], &[method], &["search"]);
+            classify(&h, &tools_only(), &[], true)
+        };
+        for method in [
+            "Tools/Call",
+            "=?base64?dG9vbHMvY2FsbA==?=",
+            "=?BASE64?dG9vbHMvY2FsbA==?=",
+        ] {
+            assert!(matches!(call(method), McpDecision::Reject(_)), "{method}");
+        }
+        assert_eq!(call("Tools/List"), McpDecision::Free);
     }
 
     #[test]

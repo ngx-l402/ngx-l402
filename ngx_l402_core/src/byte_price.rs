@@ -69,18 +69,23 @@ pub fn parse_size_from(value: &str) -> Result<String, String> {
 }
 
 /// The URL asked for the size of `path`, or `None` if `path` holds a byte that
-/// a URL path can't hold unencoded, or doesn't start with `/`: a rewrite can
-/// leave it as `@other.example/x`, which would name another host.
+/// a URL path can't hold unencoded.
 ///
 /// `proxy_pass http://upstream$uri` sends the decoded path as it is, so the
 /// upstream would take such a byte for something else: `/big?x` is served as
 /// `/big`, while the size of a file named `big?x` is what would be priced.
 /// Brackets pass, though a strict URL encodes them too: no upstream takes them
-/// for something else, and downloads get names like `report[1].pdf`.
+/// for something else, and downloads get names like `report[1].pdf`. Letters
+/// outside ASCII don't: Python reads `é` as `Ã©`, and Node answers `400`.
+///
+/// A rewrite can also leave a path that names another host, such as
+/// `@other.example/x`, or one with `..`, which the HTTP client resolves and
+/// `proxy_pass` doesn't. Both are `None` too.
 pub fn size_url(base: &str, path: &[u8]) -> Option<String> {
     let path = std::str::from_utf8(path).ok()?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/[]".contains(&b);
-    (path.starts_with('/') && path.bytes().all(plain)).then(|| format!("{base}{path}"))
+    let as_sent = path.starts_with('/') && !path.split('/').any(|s| matches!(s, "." | ".."));
+    (as_sent && path.bytes().all(plain)).then(|| format!("{base}{path}"))
 }
 
 /// The size in a `HEAD` answer. A missing resource is 0 bytes, so it costs the
@@ -196,6 +201,7 @@ mod tests {
             "/blobs/v1.2_big-file~.bin",
             "/a;b=c/d,(e)+@f:$g&h!*'i",
             "/report[1].pdf",
+            "/.hidden/a..b",
         ] {
             assert_eq!(
                 size_url("http://store:3000", path.as_bytes()),
@@ -217,10 +223,13 @@ mod tests {
             "/\\big",
             "/big\0",
             "/bíg",
-            // Would be asked of another host.
+            // Would be asked of another host, or for another path.
             "@other.example/big",
             ".other.example/big",
             "",
+            "/blobs/../big",
+            "/blobs/./big",
+            "/blobs/..",
         ] {
             assert_eq!(size_url("http://b", bad.as_bytes()), None, "{bad:?}");
         }

@@ -3158,6 +3158,8 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         )
     };
 
+    metrics::inc(metrics::Metric::RequestsTotal);
+
     // The price found so far is the floor. A refused X-Lightning proof is
     // answered without a price, so it isn't sized.
     let mut unpriced = None;
@@ -3188,7 +3190,6 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         caveats.push(ngx_l402_core::amount_caveat(final_amount));
     }
 
-    metrics::inc(metrics::Metric::RequestsTotal);
     let auth_present = auth_header.is_some() || x_lightning_refusal.is_some();
     let auth_start = Instant::now();
     let result = match unpriced.or(x_lightning_refusal.map(|(status, _)| status)) {
@@ -3223,8 +3224,9 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
             })
         }
         // A refused X-Cashu token is a failed BUD-07 proof too, 400 even where
-        // the Cashu check said 401. Our own failure has no reason.
-        _ if from_x_cashu => LAST_CASHU_REASON.with(|r| r.take()),
+        // the Cashu check said 401. Our own failure has no reason. A request
+        // that can't be priced skipped that check, so the reason is an older one's.
+        _ if from_x_cashu && unpriced.is_none() => LAST_CASHU_REASON.with(|r| r.take()),
         _ => None,
     };
     let result = if x_reason.is_some() { 400 } else { result };

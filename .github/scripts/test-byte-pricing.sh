@@ -53,6 +53,7 @@ http {
         }
         location @stored { return 201; }
         location = /manifest { l402_manifest; }
+        location = /metrics { l402_metrics; }
     }
 }'
 docker exec "$container" sh -c 'mkdir -p /tmp/bytes/blob &&
@@ -71,6 +72,8 @@ curl_in() {
 }
 
 status_of() { curl_in -o /dev/null -w '%{http_code}' "$@"; }
+
+requests_total() { curl_in "$B/metrics" | awk '$1 == "l402_requests_total" { print $2 }'; }
 
 # request <curl args>... — prints "<status> <macaroon> <invoice>", the last two
 # from a 402's challenge, else "-".
@@ -139,7 +142,9 @@ check "$(msat "$inv")" 30000 "brackets in a file name change nothing"
 read -r status mac inv < <(request "$B/blob/missing")
 check "$(msat "$inv")" 1000 "a file upstream doesn't have costs the floor"
 # Proxied as $uri, this is a request for /blob/big.
+before=$(requests_total)
 check "$(status_of "$B/blob/big%3Fx")" 400 "a path the upstream would read as another is refused"
+check "$(($(requests_total) - before))" 1 "counted"
 check "$(curl_in -o /dev/null -D - "$B/trial/big%3Fx" | grep -ci '^x-l402-dry-run: 1')" 1 \
     "and reported by a dry run"
 

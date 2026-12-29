@@ -11,9 +11,8 @@ feeds it mutated bytes and holds it to its contract:
 - `render_payment_page` — the 402 payment page: arbitrary invoice, macaroon
   and Cashu strings must render a complete page, and no `<` from the
   macaroon, the Cashu request or the mint may reach it raw.
-- `redact_redis_url` — credential redaction for logs: whatever follows
-  `://` must lose its whole userinfo, down to the last `@`, and keep scheme
-  and host.
+- `redact_redis_url` — credential redaction for logs: a URL must lose its
+  userinfo and its query and keep scheme, host and port, or be hidden whole.
 
 ## Running
 

@@ -221,6 +221,9 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
     # The payment proof is for the gateway, not for the upstream.
     proxy_set_header Authorization         "";
     proxy_set_header X-Cashu               "";
+    # Every API shares the gateway's domain, so one's cookies would reach them all.
+    proxy_set_header Cookie                "";
+    proxy_hide_header Set-Cookie;
     # Lets the upstream reject requests that didn't come through the paywall.
     proxy_set_header X-L402-Gateway-Secret "{secret}";
     proxy_set_header X-Forwarded-For       $proxy_add_x_forwarded_for;
@@ -592,6 +595,19 @@ mod tests {
         assert!(out.contains("proxy_ssl_verify on;"));
         assert!(out.contains("proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;"));
         assert!(out.contains("X-L402-Gateway-Secret \"f00d\""));
+    }
+
+    #[test]
+    fn cookies_do_not_cross_apis() {
+        for api in [api(Status::Active), mcp_api(true)] {
+            let out = render(&api, &cfg()).unwrap();
+            assert!(out.contains("proxy_hide_header Set-Cookie;"));
+            assert!(out.lines().any(|l| l.split_whitespace().eq([
+                "proxy_set_header",
+                "Cookie",
+                "\"\";"
+            ])));
+        }
     }
 
     #[tokio::test]

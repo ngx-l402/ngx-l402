@@ -1110,10 +1110,22 @@ impl L402Module {
         };
 
         let guard = ln_client.lock().await;
-        guard
+        // A token is free until it is paid, and its holder can send it as often
+        // as they like, so the node is asked about an unpaid one only every 2
+        // seconds. The payment page asks every 3.
+        let unpaid_key = format!("l402:unpaid:{}", hex::encode(&payment_hash));
+        let redis = || redis_pool()?.get().ok();
+        if redis().is_some_and(|mut conn| conn.exists(&unpaid_key).unwrap_or(false)) {
+            return Ok(None);
+        }
+        let preimage = guard
             .lookup_invoice(payment_hash)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if preimage.is_none() {
+            let _ = redis().map(|mut conn| conn.set_ex::<_, _, ()>(&unpaid_key, 1, 2));
+        }
+        Ok(preimage)
     }
 
     pub async fn get_l402_header(
@@ -3352,9 +3364,8 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                 ngx_log_error!(
                     NGX_LOG_WARN,
                     log_ref,
-                    "Invoice rate limit exceeded for IP={} path={}",
-                    client_ip,
-                    request_path
+                    "Invoice rate limit exceeded for IP={}",
+                    client_ip
                 );
                 if log_format_json {
                     log_json_event(

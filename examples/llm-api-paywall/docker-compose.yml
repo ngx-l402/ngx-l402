@@ -2,8 +2,8 @@ services:
   ollama:
     image: ollama/ollama:latest
     container_name: l402-ollama
-    ports:
-      - "11434:11434"
+    # No published port: Ollama has no login, and anyone who reached it here
+    # would skip the paywall.
     volumes:
       - ollama:/root/.ollama
 

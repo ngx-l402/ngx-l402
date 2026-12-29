@@ -3160,6 +3160,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
 
     // The price found so far is the floor. A refused X-Lightning proof is
     // answered without a price, so it isn't sized.
+    let mut unpriced = None;
     if let (Some(rate), None) = (amount_msat_per_mib, x_lightning_refusal) {
         match size_url.and_then(|url| request_bytes(url.as_deref(), content_length)) {
             Ok(bytes) => {
@@ -3175,11 +3176,11 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
                     "L402 request can't be priced by size; answering {}",
                     status
                 );
-                // Shadow mode never blocks.
-                if dry_run {
-                    return NGX_DECLINED as isize;
+                if !dry_run {
+                    return status;
                 }
-                return status;
+                // Shadow mode never blocks, only reports it below.
+                unpriced = Some(status);
             }
         }
     }
@@ -3190,8 +3191,8 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     metrics::inc(metrics::Metric::RequestsTotal);
     let auth_present = auth_header.is_some() || x_lightning_refusal.is_some();
     let auth_start = Instant::now();
-    let result = match x_lightning_refusal {
-        Some((status, _)) => status,
+    let result = match unpriced.or(x_lightning_refusal.map(|(status, _)| status)) {
+        Some(status) => status,
         None => l402_access_handler(
             auth_header,
             uri,
@@ -4467,7 +4468,7 @@ fn handle_dry_run_passthrough(
 
     match would_return {
         200 => metrics::inc(metrics::Metric::DryRunWouldAllowTotal),
-        400..=402 => metrics::inc(metrics::Metric::DryRunWouldBlockTotal),
+        400..=499 => metrics::inc(metrics::Metric::DryRunWouldBlockTotal),
         _ => {}
     }
     if rate_limited {

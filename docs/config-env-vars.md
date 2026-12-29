@@ -451,7 +451,8 @@ A download has no body, so `l402_size_from` asks the upstream: the size is the
 (`$uri`). A `404` costs the floor. Another status, no `Content-Length`, or no
 answer within 5 seconds is a `503`. A path that needs percent-encoding, such as
 one with a `?` or a space in it, is a `400`: nginx sends `$uri` decoded, so the
-upstream would read another path.
+upstream would read another path. So is one that a `rewrite` left without its
+leading `/`.
 
 Proxy that same `$uri`, so the size is the size of what is served:
 

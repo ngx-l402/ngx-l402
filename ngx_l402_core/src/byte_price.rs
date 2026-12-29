@@ -69,16 +69,18 @@ pub fn parse_size_from(value: &str) -> Result<String, String> {
 }
 
 /// The URL asked for the size of `path`, or `None` if `path` holds a byte that
-/// a URL path can't hold unencoded.
+/// a URL path can't hold unencoded, or doesn't start with `/`: a rewrite can
+/// leave it as `@other.example/x`, which would name another host.
 ///
 /// `proxy_pass http://upstream$uri` sends the decoded path as it is, so the
 /// upstream would take such a byte for something else: `/big?x` is served as
 /// `/big`, while the size of a file named `big?x` is what would be priced.
+/// Brackets pass, though a strict URL encodes them too: no upstream takes them
+/// for something else, and downloads get names like `report[1].pdf`.
 pub fn size_url(base: &str, path: &[u8]) -> Option<String> {
     let path = std::str::from_utf8(path).ok()?;
-    path.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b))
-        .then(|| format!("{base}{path}"))
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/[]".contains(&b);
+    (path.starts_with('/') && path.bytes().all(plain)).then(|| format!("{base}{path}"))
 }
 
 /// The size in a `HEAD` answer. A missing resource is 0 bytes, so it costs the
@@ -189,7 +191,12 @@ mod tests {
 
     #[test]
     fn size_url_is_the_base_and_the_path() {
-        for path in ["/", "/blobs/v1.2_big-file~.bin", "/a;b=c/d,(e)+@f:$g&h!*'i"] {
+        for path in [
+            "/",
+            "/blobs/v1.2_big-file~.bin",
+            "/a;b=c/d,(e)+@f:$g&h!*'i",
+            "/report[1].pdf",
+        ] {
             assert_eq!(
                 size_url("http://store:3000", path.as_bytes()),
                 Some(format!("http://store:3000{path}"))
@@ -207,10 +214,13 @@ mod tests {
             "/%62ig",
             "/big HTTP/1.0",
             "/big\r\nX: y",
-            "/big[1]",
             "/\\big",
             "/big\0",
             "/bíg",
+            // Would be asked of another host.
+            "@other.example/big",
+            ".other.example/big",
+            "",
         ] {
             assert_eq!(size_url("http://b", bad.as_bytes()), None, "{bad:?}");
         }

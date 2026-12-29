@@ -86,3 +86,7 @@ invoice behind the scenes.
 
 `LND_MACAROON_HEX` can spend from your node. Use a node with a small balance for
 demos, scope the macaroon to send-only if you can, and never commit the value.
+
+The model decides when to buy, so `L402_MAX_SATS` (default 1000) caps what one
+call can cost, routing fee included. It does not cap how many calls it makes; the
+node's balance does.

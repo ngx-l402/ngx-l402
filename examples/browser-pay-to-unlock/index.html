@@ -221,9 +221,17 @@ async function retry(preimage) {
   }
 }
 
+// As text, not HTML: a wallet's error can repeat what the invoice says.
+function warnNote(message) {
+  const span = document.createElement('span');
+  span.className = 'warn';
+  span.textContent = message;
+  $('webln-note').replaceChildren(span);
+}
+
 async function payWithWebLN() {
   if (!window.webln) {
-    $('webln-note').innerHTML = '<span class="warn">No WebLN wallet detected (try the Alby extension), or pay manually below.</span>';
+    warnNote('No WebLN wallet detected (try the Alby extension), or pay manually below.');
     return;
   }
   try {
@@ -232,7 +240,7 @@ async function payWithWebLN() {
     if (!res || !res.preimage) throw new Error('wallet returned no preimage');
     await retry(res.preimage);
   } catch (e) {
-    $('webln-note').innerHTML = '<span class="warn">WebLN: ' + String(e.message || e) + '</span>';
+    warnNote('WebLN: ' + String(e.message || e));
   }
 }
 
@@ -240,7 +248,7 @@ $('go').addEventListener('click', request);
 $('pay-webln').addEventListener('click', payWithWebLN);
 $('submit-preimage').addEventListener('click', () => {
   const p = $('preimage').value.trim().toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(p)) { $('webln-note').innerHTML = '<span class="warn">Preimage must be 64 hex characters.</span>'; return; }
+  if (!/^[0-9a-f]{64}$/.test(p)) { warnNote('Preimage must be 64 hex characters.'); return; }
   retry(p);
 });
 $('copy-inv').addEventListener('click', () => navigator.clipboard.writeText(state.invoice || ''));

@@ -69,12 +69,12 @@ control as the agent's wallet (`--payer lnd-rest`).
    point `--payer lnd-rest` at its REST port:
 
 ```bash
+export LND_MACAROON_HEX="$(xxd -ps -c2000 /path/to/admin.macaroon)"
 python agent.py \
   --gateway http://localhost:8000 --path /protected \
   --discover \
   --payer lnd-rest \
   --lnd-rest-url https://127.0.0.1:8080 \
-  --lnd-macaroon-hex "$(xxd -ps -c2000 /path/to/admin.macaroon)" \
   --lnd-no-verify
 ```
 
@@ -82,6 +82,10 @@ python agent.py \
 
 Same as Path B, but `--gateway` is your real deployment and `--lnd-rest-url`
 is your own mainnet LND. This is the shape of a production agent.
+
+The agent pays without asking, so it never spends more than `--max-sats`
+(default 1000) on the call, routing fee included. Set it to the price you expect
+plus room for that fee.
 
 ## Auto-detect mode
 

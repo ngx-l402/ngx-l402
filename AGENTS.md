@@ -12,7 +12,7 @@ An nginx dynamic module written in Rust that puts L402 (Lightning HTTP 402, the 
 |---|---|
 | `ngx_l402_core/` | Pure Rust, no nginx symbols. **All unit tests live here**, plus crate-level integration tests in `ngx_l402_core/tests/` (real captured mint responses guarding cdk compat). |
 | `src/` | The cdylib nginx loads. `test = false` — it cannot host tests (nginx symbols don't link). Put logic in core, test it there, re-export if needed. |
-| `grpc-server/`, `stress-test/` | Standalone crates, deliberately outside the workspace; `stress-test/` carries its own `Cargo.lock`. `grpc-server/` is deliberately lockless — its `Cargo.lock` isn't gitignored, so a local build leaves one that's easy to commit by accident. |
+| `grpc-server/`, `stress-test/`, `ngx_l402_core/fuzz/` | Standalone crates, deliberately outside the workspace; `stress-test/` carries its own `Cargo.lock`, the other two are deliberately lockless. `grpc-server/`'s `Cargo.lock` isn't gitignored, so a local build leaves one that's easy to commit by accident. |
 | `docs/` | The mdBook pages (`book.toml` at the repo root). A new page must also be added to `docs/SUMMARY.md`, or it never renders. |
 | `.ngit/act/workflows/` | Generated mirror of the GitHub workflows for the Nostr/act CI — never hand-edit. Only the `workflows/` subtree is generated; the `sync.sh` and `README.md` beside it are edited by hand, and leaving a workflow out of the mirror means editing `sync.sh`. See the workflow rule below. |
 | `.github/`, `docker-compose.yml`, `Dockerfile` | CI, and the local regtest stack (bitcoind, LND, Redis, Cashu mint, nginx). |
@@ -46,7 +46,7 @@ cargo fmt --check
 # clippy needs NGINX_SOURCE_DIR set to a ./configure --with-compat nginx tree — see "Setup and build" above
 cargo clippy --all-targets -- -D warnings
 cargo test -p ngx_l402_core
-# machete is a third-party subcommand — install the version pinned in .github/workflows/machete.yml
+# machete is a third-party subcommand — install the version pinned in .github/workflows/lint.yml
 cargo machete
 # audit is a CI gate too — one-time install: cargo install cargo-audit --locked (as audit.yml does)
 cargo audit

@@ -1181,7 +1181,11 @@ impl L402Module {
             }
         };
 
-        debug!("📜 Generated invoice: {}", invoice);
+        // Log the payment hash only. Under `l402_auto_detect_payment` the
+        // macaroon alone redeems a settled invoice, so it is a credential and
+        // stays out of the logs, like the Authorization header; the hash is
+        // enough to look the invoice up on the node.
+        debug!("📜 Generated invoice: payment_hash={}", payment_hash);
 
         // Only add expiry time caveat if timeout_secs > 0
         if timeout_secs > 0 {
@@ -1196,7 +1200,6 @@ impl L402Module {
         match macaroon_util::get_macaroon_as_string(payment_hash, caveats, self.root_key.clone()) {
             Ok(macaroon_string) => {
                 let header_value = l402::format_challenge(&macaroon_string, &invoice);
-                debug!("🍪 Generated macaroon header: {}", header_value);
                 Some(header_value)
             }
             Err(error) => {

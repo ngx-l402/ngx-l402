@@ -25,7 +25,7 @@ and it is why a proposal cannot go green on Nostr and red on GitHub.
     sync.sh                       regenerates workflows/ from .github/workflows/
     workflows/tests.yml           the integration suite
     workflows/nginx-compat.yml    the nginx version matrix
-    workflows/lint.yml            fmt, clippy, and the sync check
+    workflows/lint.yml            fmt, clippy, cargo machete, and the sync check
     workflows/audit.yml           cargo audit
 
 That is the whole directory. No shell, no Docker bootstrap, no ported test

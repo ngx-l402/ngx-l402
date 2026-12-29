@@ -3,18 +3,20 @@
 use url::Url;
 
 /// Redact the credentials of a Redis URL so it can be logged: the userinfo, and
-/// the query, where a unix socket's URL has its password (`?pass=`). Non-URL or
-/// credential-less inputs are returned unchanged.
+/// the query, where a unix socket's URL has its password (`?pass=`).
 ///
-/// Parsed rather than cut at '@' or '?', since a password can hold either.
+/// Parsed rather than cut at '@' or '?', since a password can hold either. One
+/// that doesn't parse is hidden whole, and so is one with a fragment other than
+/// `#insecure`: an unencoded '#' in a password ends the URL there, so the host
+/// and the fragment can each hold a piece of it.
 pub fn redact_redis_url(url: &str) -> String {
-    let Some((scheme, _)) = url.split_once("://") else {
-        return url.to_string();
-    };
-    let hidden = format!("{scheme}://***");
+    let hidden = "***".to_string();
     let Ok(mut parsed) = Url::parse(url) else {
         return hidden;
     };
+    if parsed.fragment().is_some_and(|f| f != "insecure") {
+        return hidden;
+    }
     if parsed.query().is_some() {
         parsed.set_query(Some("***"));
     }
@@ -47,11 +49,6 @@ mod tests {
         assert_eq!(redact_redis_url("redis://host:6379"), "redis://host:6379");
     }
 
-    #[test]
-    fn leaves_non_url_unchanged() {
-        assert_eq!(redact_redis_url("not-a-url"), "not-a-url");
-    }
-
     /// The redacted output must never contain the secret or the username.
     #[test]
     fn output_never_contains_the_secret() {
@@ -71,6 +68,10 @@ mod tests {
                 "unix:///run/redis.sock?pass=to@psecret",
                 "unix:///run/redis.sock?***",
             ),
+            (
+                "unix:/run/redis.sock?pass=topsecret",
+                "unix:/run/redis.sock?***",
+            ),
             ("unix:///run/redis.sock", "unix:///run/redis.sock"),
         ] {
             assert_eq!(redact_redis_url(url), want);
@@ -80,7 +81,23 @@ mod tests {
     /// Nothing of a URL that doesn't parse can be told apart from a password.
     #[test]
     fn hides_an_invalid_url() {
-        assert_eq!(redact_redis_url("redis://user:p?ss@host"), "redis://***");
+        assert_eq!(redact_redis_url("redis://user:p?ss@host"), "***");
+        assert_eq!(redact_redis_url("/run/redis.sock?pass=topsecret"), "***");
+    }
+
+    #[test]
+    fn hides_a_password_cut_at_a_hash() {
+        for url in [
+            "redis://host:6379/#user:topsecret@host",
+            "unix:///run/redis.sock?pass=to#psecret",
+            "redis://:to#psecret@host",
+        ] {
+            assert!(!redact_redis_url(url).contains("psecret"), "{url}");
+        }
+        assert_eq!(
+            redact_redis_url("rediss://:pw@host/#insecure"),
+            "rediss://***@host/#insecure"
+        );
     }
 
     /// An unencoded '@' inside the password must not leak the suffix.

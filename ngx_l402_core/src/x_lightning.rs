@@ -24,12 +24,13 @@ pub fn parse_preimage(proof: &str) -> Option<[u8; 32]> {
 
 /// How long a record waits for its preimage, in seconds. A macaroon with a
 /// lifetime is refused once it ends, so its record goes with it. One without
-/// would keep its record forever, so that record lives `preimage_ttl`.
+/// gets a day at most: anyone can have a record stored without paying, so it
+/// can't stay for as long as a spent preimage may have to (`preimage_ttl`).
 pub fn macaroon_record_ttl(macaroon_timeout: i64, preimage_ttl: u64) -> u64 {
     if macaroon_timeout > 0 {
         macaroon_timeout as u64
     } else {
-        preimage_ttl
+        preimage_ttl.min(86_400)
     }
 }
 
@@ -89,7 +90,8 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_a_macaroon_without_expiry_gets_the_preimage_ttl() {
-        assert_eq!(macaroon_record_ttl(0, 86_400), 86_400);
+    fn a_record_of_a_macaroon_without_expiry_gets_a_day_at_most() {
+        assert_eq!(macaroon_record_ttl(0, 600), 600);
+        assert_eq!(macaroon_record_ttl(0, 2_147_483_647), 86_400);
     }
 }

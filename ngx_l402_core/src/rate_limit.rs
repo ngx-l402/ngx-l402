@@ -1,23 +1,35 @@
 //! The `l402_invoice_rate_limit` directive: parsing its value, and deriving the
 //! Redis key its counter lives under.
 
+use std::net::Ipv6Addr;
+
 /// Build the Redis key for one (client, route) invoice-rate bucket.
 ///
 /// Both components are hashed, so the key length is fixed no matter what the
-/// client sends. Hashing only the path would leave the address half
+/// client sends. Hashing only the route would leave the address half
 /// unbounded, and a multi-kilobyte header would become a multi-kilobyte
 /// Redis key, one per distinct value.
 ///
 /// The two are separated by a NUL before hashing. Concatenating them directly
 /// would make `("ab", "c")` and `("a", "bc")` collide into one bucket, letting
-/// a crafted path share (and exhaust) another client's limit.
-pub fn invoice_rate_limit_key(client: &str, path: &str) -> String {
+/// one client share (and exhaust) another's limit.
+///
+/// An IPv6 client counts by its /64, the least a network hands out: one host
+/// can use every address in it, a new one for each request.
+pub fn invoice_rate_limit_key(client: &str, route: &str) -> String {
     use cdk::secp256k1::hashes::{sha256, Hash};
 
-    let mut buf = Vec::with_capacity(client.len() + path.len() + 1);
+    let client = match client.parse::<Ipv6Addr>() {
+        Ok(ip) if ip.to_ipv4_mapped().is_none() => {
+            Ipv6Addr::from(u128::from(ip) >> 64 << 64).to_string()
+        }
+        _ => client.to_string(),
+    };
+
+    let mut buf = Vec::with_capacity(client.len() + route.len() + 1);
     buf.extend_from_slice(client.as_bytes());
     buf.push(0);
-    buf.extend_from_slice(path.as_bytes());
+    buf.extend_from_slice(route.as_bytes());
 
     format!("l402:invoice_rate:{}", sha256::Hash::hash(&buf))
 }
@@ -86,9 +98,17 @@ mod tests {
         assert_ne!(a, invoice_rate_limit_key("1.2.3.4", "/other"));
     }
 
+    #[test]
+    fn ipv6_addresses_of_one_network_share_a_bucket() {
+        let key = |ip| invoice_rate_limit_key(ip, "/protected");
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        // IPv4 on a dual-stack socket is still one host per address.
+        assert_ne!(key("::ffff:192.0.2.1"), key("::ffff:192.0.2.2"));
+    }
+
     /// Without a separator, ("ab", "c") and ("a", "bc") hash identically and
-    /// share one bucket — a crafted path could then exhaust another client's
-    /// limit.
+    /// share one bucket — one client could then exhaust another's limit.
     #[test]
     fn key_is_unambiguous_across_the_boundary() {
         assert_ne!(

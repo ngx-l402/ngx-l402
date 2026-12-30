@@ -791,6 +791,19 @@ pub fn cache_settled_preimage(payment_hash: &[u8], preimage: &[u8]) -> Result<()
     Ok(())
 }
 
+/// Notes for 2 seconds that the node called an invoice unpaid. A token is free
+/// until it is paid, and its holder can send it as often as they like. The
+/// payment page asks every 3 seconds.
+fn unpaid_key(payment_hash: &[u8]) -> String {
+    format!("l402:unpaid:{}", hex::encode(payment_hash))
+}
+
+fn is_known_unpaid(payment_hash: &[u8]) -> bool {
+    redis_pool()
+        .and_then(|pool| pool.get().ok())
+        .is_some_and(|mut conn| conn.exists(unpaid_key(payment_hash)).unwrap_or(false))
+}
+
 /// Parse the macaroon from an L402 authorization string and return
 /// the raw 32-byte payment hash embedded in its identifier.
 ///
@@ -1074,10 +1087,20 @@ impl L402Module {
         };
 
         let guard = ln_client.lock().await;
-        guard
+        // Another request may have asked while this one waited.
+        if is_known_unpaid(&payment_hash) {
+            return Ok(None);
+        }
+        let unpaid_key = unpaid_key(&payment_hash);
+        let preimage = guard
             .lookup_invoice(payment_hash)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if preimage.is_none() {
+            let conn = redis_pool().and_then(|pool| pool.get().ok());
+            let _ = conn.map(|mut conn| conn.set_ex::<_, _, ()>(unpaid_key, 1, 2));
+        }
+        Ok(preimage)
     }
 
     pub async fn get_l402_header(
@@ -3306,15 +3329,17 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
         if let Some((max_requests, window_secs)) = invoice_rate_limit {
             let client_ip = get_client_ip(request);
             // SAFETY: `request` is the valid pointer nginx passed to this handler.
-            unsafe { warn_if_proxy_header_ignored(request, &client_ip) };
-            if !check_invoice_rate_limit(&client_ip, &request_path, max_requests, window_secs) {
+            let within_limit = unsafe {
+                warn_if_proxy_header_ignored(request, &client_ip);
+                check_invoice_rate_limit(request, &client_ip, max_requests, window_secs)
+            };
+            if !within_limit {
                 metrics::inc(metrics::Metric::RateLimitedTotal);
                 ngx_log_error!(
                     NGX_LOG_WARN,
                     log_ref,
-                    "Invoice rate limit exceeded for IP={} path={}",
-                    client_ip,
-                    request_path
+                    "Invoice rate limit exceeded for IP={}",
+                    client_ip
                 );
                 if log_format_json {
                     log_json_event(
@@ -3703,11 +3728,28 @@ pub fn l402_access_handler(
                     }
                 };
 
-                // 3. Resolve preimage: Redis cache → node lookup
+                // 3. Check everything but the payment first, so only a token
+                // issued here for this request can cost a node lookup.
+                let issued = binding.check_bound(&mac).and_then(|()| {
+                    let key = macaroon::MacaroonKey::generate(&module.root_key);
+                    binding
+                        .verifier()
+                        .verify(&mac, &key, Vec::new())
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = issued {
+                    warn!("⚠️ L402 auto-detect verification failed: {}", e);
+                    return 401;
+                }
+
+                // 4. Resolve preimage: Redis cache → node lookup
                 let preimage_bytes: Vec<u8> =
                     if let Some(cached) = get_cached_settled_preimage(&payment_hash) {
                         debug!("💾 Using cached settled preimage");
                         cached
+                    } else if is_known_unpaid(&payment_hash) {
+                        info!("⏳ Invoice not yet settled — returning 402");
+                        return 402;
                     } else {
                         // Reuse the per-worker LN client + handler runtime (same as
                         // invoice generation) — no separate detector or runtime.
@@ -3747,13 +3789,13 @@ pub fn l402_access_handler(
                         }
                     };
 
-                // 4. Check replay (skipped when indefinite access is enabled).
+                // 5. Check replay (skipped when indefinite access is enabled).
                 if !indefinite_access && is_preimage_used(&preimage_bytes) {
                     error!("🚨 Replay attack detected: preimage already used");
                     return 401;
                 }
 
-                // 5. Verify the macaroon against the request binding. Scope,
+                // 6. Verify the macaroon against the request binding. Scope,
                 // method, and expiry enforcement — including the auth-bypass
                 // guard — live in l402_middleware, shared with every consumer.
                 if preimage_bytes.len() != 32 {
@@ -4420,8 +4462,10 @@ fn handle_dry_run_passthrough(
         match invoice_rate_limit {
             Some((max_requests, window_secs)) => {
                 // SAFETY: `request` is the valid pointer nginx passed to this handler.
-                unsafe { warn_if_proxy_header_ignored(request, &client_ip) };
-                !check_invoice_rate_limit(&client_ip, request_path, max_requests, window_secs)
+                unsafe {
+                    warn_if_proxy_header_ignored(request, &client_ip);
+                    !check_invoice_rate_limit(request, &client_ip, max_requests, window_secs)
+                }
             }
             None => false,
         }
@@ -5793,7 +5837,16 @@ unsafe fn warn_if_proxy_header_ignored(request: *mut ngx_http_request_t, bucket_
 }
 
 /// Fixed-window INCR+EXPIRE counter. Fails open if Redis is unavailable.
-fn check_invoice_rate_limit(ip: &str, path: &str, max_requests: u32, window_secs: u64) -> bool {
+///
+/// # Safety
+/// `request` must be the valid, non-null pointer nginx passes to the access
+/// handler.
+unsafe fn check_invoice_rate_limit(
+    request: *mut ngx_http_request_t,
+    ip: &str,
+    max_requests: u32,
+    window_secs: u64,
+) -> bool {
     let Some(pool) = redis_pool() else {
         warn!("Redis not configured - invoice rate limiting disabled");
         return true;
@@ -5804,7 +5857,20 @@ fn check_invoice_rate_limit(ip: &str, path: &str, max_requests: u32, window_secs
         return true;
     };
 
-    let key = ngx_l402_core::invoice_rate_limit_key(ip, path);
+    // Counted per location, not per URL: a client can make up new URLs, and each
+    // would start a fresh count. The server's name keeps two `location /` apart,
+    // and the limit tells `location = /a` from `location /a`.
+    // SAFETY: caller guarantees `request` is valid.
+    let r = unsafe { &*request };
+    let server = NgxHttpCoreModule::server_conf(r).map(|s| s.server_name.to_string());
+    let location = NgxHttpCoreModule::location_conf(r).map(|l| l.name.to_string());
+    let route = format!(
+        "{} {}",
+        server.unwrap_or_default(),
+        location.unwrap_or_default()
+    );
+    let counted = format!("{route} {max_requests}/{window_secs}");
+    let key = ngx_l402_core::invoice_rate_limit_key(ip, &counted);
 
     let count: u64 = match redis::Script::new(
         r#"
@@ -5829,8 +5895,8 @@ fn check_invoice_rate_limit(ip: &str, path: &str, max_requests: u32, window_secs
     let allowed = count <= max_requests as u64;
     if !allowed {
         warn!(
-            "Invoice rate limit exceeded for IP={} path={} ({}/{})",
-            ip, path, count, max_requests
+            "Invoice rate limit exceeded for IP={} location={} ({}/{})",
+            ip, route, count, max_requests
         );
     }
     allowed

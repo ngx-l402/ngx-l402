@@ -140,8 +140,8 @@ upload under [pricing by size](config-env-vars.md#pricing-by-size), gets a new
   over `X-Lightning`.
 - A `402` to `HEAD` offers no `X-Lightning`: its macaroon is bound to `HEAD`, so
   the payment would be refused on the request that follows.
-- A payment can be redeemed for `l402_macaroon_timeout` after the `402`, or for
-  `L402_PREIMAGE_TTL_SECONDS` (a day by default) when that is `0`.
+- A payment can be redeemed for `l402_macaroon_timeout` after the `402`. When
+  that is `0`, for a day, or for `L402_PREIMAGE_TTL_SECONDS` if that is less.
 - nginx refuses the directive without `REDIS_URL`. While Redis can't be
   reached, a `402` offers no `X-Lightning`, and a proof gets `503`; the
   payment stays good for a retry.

@@ -273,10 +273,10 @@ either of these on a `200`, which a call that reached the upstream never has:
 - a JSON-RPC `error` with code `402`, whose `data` holds the invoice and the
   macaroon.
 
-A token the module refuses (spent, expired, or bought for another tool) still
-gets the plain `401`, as on any L402 location. Only a client that already speaks
-L402 sends a token, and such a client reads the HTTP status; an MCP client that
-can't pay never reaches it.
+A token that is spent, expired or bought for another tool gets the same answer
+as a call without one. A forged one gets the plain `401`, as on any L402
+location. Only a client that already speaks L402 sends a token, and such a
+client reads the HTTP status; an MCP client that can't pay never reaches it.
 
 **What is refused.** The upstream parses the same body with its own JSON
 parser. If the two could disagree about the method or the name, a call could be

@@ -1088,12 +1088,12 @@ jobs:
           echo "Waiting for macaroon to expire..."
           sleep 15
 
-          # Test with expired macaroon
+          # An expired token was sold here, so it gets a new challenge
           echo "Testing protected route with expired macaroon..."
           response=$(curl -s -w "\n%{http_code}" --max-time 30 -H "Authorization: L402 $macaroon:$preimage" http://0.0.0.0:8000/protected-timeout) || true
           status_code=$(echo "$response" | tail -n1); status_code=${status_code:-000}
-          if [ "$status_code" -ne 401 ]; then
-            echo "Error: Protected route with expired macaroon returned status $status_code, expected 401"
+          if [ "$status_code" -ne 402 ]; then
+            echo "Error: Protected route with expired macaroon returned status $status_code, expected 402"
             docker logs nginx-nwc
             exit 1
           fi
@@ -1494,14 +1494,16 @@ jobs:
             exit 1
           fi
 
-          # Replaying the same valid preimage on a non-indefinite route must be rejected
-          echo "Testing protected route with reused preimage (should be rejected)..."
-          response=$(curl -s -w "\n%{http_code}" --max-time 30 \
+          # A used token must not open the route again. It gets a new challenge,
+          # because clients that keep their tokens replace one only on a 402.
+          echo "Testing protected route with reused preimage (should be challenged again)..."
+          response=$(curl -s -o /dev/null -D - --max-time 30 \
             -H "Authorization: L402 $cred_macaroon:$cred_preimage" \
             http://0.0.0.0:8000/protected) || true
-          status_code=$(echo "$response" | tail -n1); status_code=${status_code:-000}
-          if [ "$status_code" -ne 401 ]; then
-            echo "Error: Reused preimage returned status $status_code, expected 401"
+          if ! grep -q "^HTTP/[0-9.]* 402" <<<"$response" ||
+            ! grep -qi "^www-authenticate: L402 macaroon=" <<<"$response" ||
+            grep -qF "$cred_macaroon" <<<"$response"; then
+            echo "Error: Reused preimage was not answered with a new 402 challenge: $response"
             docker logs nginx-lnd
             exit 1
           fi
@@ -1644,11 +1646,11 @@ jobs:
           # Run this BEFORE the GET case so the preimage isn't yet stored as used
           # by replay protection — we want to confirm the rejection comes from
           # the method caveat, not from preimage reuse.
-          echo "HEAD /protected with GET-bound token (expect 401)..."
+          echo "HEAD /protected with GET-bound token (expect 402)..."
           cross_method_status=$(curl -o /dev/null -s -w "%{http_code}" --max-time 30 -I -H "Authorization: L402 $method_macaroon:$method_preimage" http://0.0.0.0:8000/protected) || true
           cross_method_resp="(status only: $cross_method_status)"
-          if [ "$cross_method_status" -ne 401 ]; then
-            echo "Error: HEAD /protected with GET-bound token returned $cross_method_status, expected 401 (cross-method replay must be rejected)"
+          if [ "$cross_method_status" -ne 402 ]; then
+            echo "Error: HEAD /protected with GET-bound token returned $cross_method_status, expected 402 (cross-method replay must be rejected)"
             echo "$cross_method_resp"
             docker logs nginx-lnd
             exit 1
@@ -1721,10 +1723,10 @@ jobs:
 
           # A realm token carries `Realm = …` and no `RequestPath`; a path-bound
           # location must reject it rather than let the caveat fall through.
-          echo "GET /protected with realm token (expect 401)..."
+          echo "GET /protected with realm token (expect 402)..."
           realm_escape_status=$(curl -o /dev/null -s -w "%{http_code}" --max-time 30 -H "Authorization: L402 $realm_macaroon:$realm_preimage" http://0.0.0.0:8000/protected) || true
-          if [ "$realm_escape_status" -ne 401 ]; then
-            echo "Error: GET /protected with realm token returned $realm_escape_status, expected 401 (realm token must not open a path-bound location)"
+          if [ "$realm_escape_status" -ne 402 ]; then
+            echo "Error: GET /protected with realm token returned $realm_escape_status, expected 402 (realm token must not open a path-bound location)"
             docker logs nginx-lnd
             exit 1
           fi
@@ -2319,8 +2321,8 @@ jobs:
             -H "Authorization: L402 $replay_macaroon:$replay_preimage" \
             http://0.0.0.0:8000/protected) || true
           status_code=$(echo "$response" | tail -n1); status_code=${status_code:-000}
-          if [ "$status_code" -ne 401 ]; then
-            echo "❌ Error: Replay attack with same L402 preimage returned status $status_code, expected 401"
+          if [ "$status_code" -ne 402 ]; then
+            echo "❌ Error: Replay attack with same L402 preimage returned status $status_code, expected 402"
             docker logs nginx-lnd
             exit 1
           fi

@@ -167,7 +167,7 @@ counters, which under-report by roughly a factor of `worker_processes`.)
 | `l402_payments_lightning_total` | Successful payments settled via a Lightning macaroon (classic preimage *or* auto-detect). |
 | `l402_payments_cashu_total` | Successful payments settled via a Cashu token redemption. |
 | `l402_payments_invalid_total` | Authorization headers that failed verification (enforce mode only). |
-| `l402_payments_missing_total` | Requests without an Authorization header (enforce mode only). |
+| `l402_payments_missing_total` | Requests without an Authorization header, or whose token needs a new payment (enforce mode only). |
 | `l402_invoices_generated_total` | Lightning invoices successfully generated for L402 challenges (enforce mode only). |
 | `l402_invoices_generation_errors_total` | Failures generating a Lightning invoice during challenge synthesis (returns `500`). |
 | `l402_dry_run_requests_total` | Requests handled in shadow mode. |

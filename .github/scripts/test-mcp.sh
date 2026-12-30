@@ -196,24 +196,24 @@ if [ -n "$payer" ]; then
     check "$status" 402 "an unpaid call is challenged"
     token="L402 $(jq -r '.error.data.macaroon' <<<"$body"):$(pay "$(jq -r '.error.data.invoice' <<<"$body")")"
     status=$(post_status /mcp "$(call summarize)" "${H[@]}" 'Mcp-Name: summarize' "Authorization: $token")
-    check "$status" 401 "the token does not open another tool"
+    check "$status" 402 "the token does not open another tool"
     read -r status body < <(postb /mcp "$(call search)" "${H[@]}" 'Mcp-Name: search' "Authorization: $token")
     check "$status $(jq 'has("result")' <<<"$body")" "200 true" "the paid call reaches the upstream"
     status=$(post_status /mcp "$(call search)" "${H[@]}" 'Mcp-Name: search' "Authorization: $token")
-    check "$status" 401 "the token works once"
+    check "$status" 402 "the token works once"
 
     echo "Paid calls, older client:"
     read -r status body < <(postb /mcp-legacy "$(call search)" "$O")
     check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "an unpaid call is challenged"
     token="L402 $(jq -r '.error.data.macaroon' <<<"$body"):$(pay "$(jq -r '.error.data.invoice' <<<"$body")")"
-    status=$(post_status /mcp-legacy "$(call summarize)" "$O" "Authorization: $token")
-    check "$status" 401 "the token does not open another tool"
+    read -r status body < <(postb /mcp-legacy "$(call summarize)" "$O" "Authorization: $token")
+    check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "the token does not open another tool"
     read -r status body < <(postb /mcp-legacy "$(call search)" "$O" "Authorization: $token")
     check "$status $(jq 'has("result")' <<<"$body")" "200 true" "the paid call reaches the upstream"
     check "$(docker exec "$container" tail -n 1 /tmp/mcp-upstream.log)" "$(call search)" \
         "with its body unchanged"
-    status=$(post_status /mcp-legacy "$(call search)" "$O" "Authorization: $token")
-    check "$status" 401 "the token works once"
+    read -r status body < <(postb /mcp-legacy "$(call search)" "$O" "Authorization: $token")
+    check "$status $(jq -r '.error.code' <<<"$body")" "200 402" "the token works once"
 
     if [ "$failures" -ne 0 ]; then
         echo "$failures paid MCP check(s) failed"

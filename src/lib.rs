@@ -2068,6 +2068,17 @@ fn token_pays(mac: &macaroon::Macaroon, price_msat: i64, unbound_msat: Option<i6
     ngx_l402_core::token_covers(predicates, price_msat, unbound_msat)
 }
 
+/// Whether `auth` is a token signed with `root_key` together with its payment.
+/// Says nothing about what it was sold for, its age or whether it was used.
+fn was_sold_here(auth: &str, root_key: &[u8]) -> bool {
+    let Ok((mac, preimage)) = utils::parse_l402_header(auth) else {
+        return false;
+    };
+    let mut any_caveat = macaroon::Verifier::default();
+    any_caveat.satisfy_general(|_| true);
+    l402::verify_l402_with_verifier(&mac, &mut any_caveat, root_key.to_vec(), preimage).is_ok()
+}
+
 /// How long `l402_size_from` may take to answer.
 const SIZE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -3154,7 +3165,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     let result = match unpriced.or(x_lightning_refusal.map(|(status, _)| status)) {
         Some(status) => status,
         None => l402_access_handler(
-            auth_header,
+            auth_header.clone(),
             uri,
             method,
             final_amount,
@@ -3165,6 +3176,18 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
             macaroon_timeout,
             amount_bound.then_some(amount_msat),
         ),
+    };
+    // A client that keeps its tokens replaces one only on a 402. After a 401 it
+    // would send the same token forever.
+    let result = match &auth_header {
+        Some(auth)
+            if result == 401
+                && x_lightning_preimage.is_none()
+                && was_sold_here(auth, &module.root_key) =>
+        {
+            402
+        }
+        _ => result,
     };
     // The replacement challenge must quote what a fresh one would: the Redis
     // tool or path price and the Redis LNURL, not the static fallback.
@@ -3274,7 +3297,7 @@ pub unsafe extern "C" fn l402_access_handler_wrapper(request: *mut ngx_http_requ
     }
 
     // RFC 9110 requires a 401 to carry a challenge, and a 401 without one —
-    // bad macaroon, bad preimage, replay — leaves clients with no stated way
+    // bad macaroon, bad preimage — leaves clients with no stated way
     // forward. Naming the scheme is a valid challenge and costs nothing;
     // minting a fresh invoice for each failed credential is the expense
     // `l402_invoice_rate_limit` exists to bound, so the client is told to

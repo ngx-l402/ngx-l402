@@ -11,8 +11,12 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const MAX_BODY: usize = 1 << 20;
+/// How many servers are read at a time. Anyone can ask for that, and each one
+/// can fill `MAX_BODY`.
+static READS: Semaphore = Semaphore::const_new(100);
 const MAX_PAGES: usize = 5;
 pub const MAX_TOOLS: usize = 200;
 /// The protocol version we ask for. Servers on newer or older versions answer
@@ -247,6 +251,13 @@ impl Session {
     }
 }
 
+/// A server's name and version. The JSON they come from isn't kept: in memory
+/// it can take 100 times the size it was sent in.
+fn server_info(info: &Value) -> Option<[String; 2]> {
+    let text = |k| one_line(info[k].as_str().unwrap_or(""), 60);
+    info.is_object().then(|| ["name", "version"].map(text))
+}
+
 /// Check whether the URL is an MCP server and read its tools.
 /// `Ok(None)`: it answered, but not as an MCP server.
 pub async fn discover(
@@ -254,6 +265,7 @@ pub async fn discover(
     ip: IpAddr,
     secret: Option<&str>,
 ) -> Result<Option<McpInfo>, Invalid> {
+    let _turn = READS.acquire().await;
     let mut s = Session {
         client: client(up, ip)?,
         url: up.url(),
@@ -285,16 +297,16 @@ pub async fn discover(
         read_capped(resp, MAX_BODY)
             .await
             .and_then(|b| find_message(&b, &json!(1)))
-            .and_then(|m| m.get("result").cloned())
+            .and_then(|mut m| m.get_mut("result").map(Value::take))
     } else {
         None
     };
     let modern_only = init.is_none();
-    let mut info = Value::Null;
+    let mut server = None;
     let mut protocol_version = HEADER_VERSION.to_string();
     if let Some(result) = init {
         s.session_id = session_id;
-        info = result["serverInfo"].clone();
+        server = server_info(&result["serverInfo"]);
         protocol_version = result["protocolVersion"]
             .as_str()
             .unwrap_or(PROBE_VERSION)
@@ -326,8 +338,8 @@ pub async fn discover(
             break;
         };
         listed |= result["tools"].is_array();
-        if info.is_null() {
-            info = result["_meta"]["io.modelcontextprotocol/serverInfo"].clone();
+        if server.is_none() {
+            server = server_info(&result["_meta"]["io.modelcontextprotocol/serverInfo"]);
         }
         for t in result
             .get("tools")
@@ -383,10 +395,10 @@ pub async fn discover(
             .await;
     }
 
-    let text = |k: &str| one_line(info[k].as_str().unwrap_or(""), 60);
+    let [server_name, server_version] = server.unwrap_or_default();
     Ok(Some(McpInfo {
-        server_name: text("name"),
-        server_version: text("version"),
+        server_name,
+        server_version,
         protocol_version,
         tools,
         headers_enforced,

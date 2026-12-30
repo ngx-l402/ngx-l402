@@ -6,6 +6,7 @@
 //! redirect, and reads at most `MAX_BODY` bytes, because the URL is untrusted.
 
 use crate::validate::{read_capped, Invalid, Upstream};
+use reqwest::header::HeaderValue;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
@@ -90,7 +91,7 @@ pub fn tool_name_ok(name: &str) -> bool {
 struct Session {
     client: reqwest::Client,
     url: String,
-    session_id: Option<String>,
+    session_id: Option<HeaderValue>,
     version: Option<String>,
     /// The gateway secret, for a server that already requires it.
     secret: Option<String>,
@@ -277,12 +278,9 @@ pub async fn discover(
             )))
         }
     };
-    let session_id = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| v.len() <= 256 && v.chars().all(|c| c.is_ascii_graphic()))
-        .map(str::to_string);
+    // Kept whatever it looks like: a server that misses its session refuses
+    // everything, which would pass for a header check below.
+    let session_id = resp.headers().get("mcp-session-id").cloned();
     let init = if resp.status().is_success() {
         read_capped(resp, MAX_BODY)
             .await
@@ -710,6 +708,34 @@ mod tests {
             let found = discover(&up, ip, None).await.unwrap().unwrap();
             assert_eq!(found.headers_enforced, enforced, "server {i}");
         }
+    }
+
+    /// A server that runs older bodies without a look at their headers, but
+    /// only in its session.
+    #[tokio::test]
+    async fn a_missing_session_is_not_a_header_check() {
+        let (up, ip) = serve(|h, body| {
+            let msg = body.get(0).unwrap_or(&body);
+            let session = "s".repeat(5000);
+            let version = &msg["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"];
+            let refused = if version == HEADER_VERSION {
+                mismatch(&h, msg)
+            } else {
+                msg["method"] != "initialize" && header(&h, "mcp-session-id") != session
+            };
+            let result = json!({ "protocolVersion": PROBE_VERSION, "tools": [] });
+            let (status, mut reply) = if refused {
+                let error = json!({ "error": { "code": HEADER_MISMATCH } });
+                (StatusCode::BAD_REQUEST, error)
+            } else {
+                (StatusCode::OK, json!({ "result": result }))
+            };
+            reply["id"] = msg["id"].clone();
+            (status, [("mcp-session-id", session)], Json(reply))
+        })
+        .await;
+        let found = discover(&up, ip, None).await.unwrap().unwrap();
+        assert!(!found.headers_enforced);
     }
 
     /// Our requests with a wrong header are refused, but not for the header.

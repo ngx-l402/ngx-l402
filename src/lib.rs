@@ -5908,7 +5908,8 @@ unsafe fn check_invoice_rate_limit(
     };
 
     // Counted per location, not per URL: a client can make up new URLs, and each
-    // would start a fresh count. The server's name keeps two `location /` apart.
+    // would start a fresh count. The server's name keeps two `location /` apart,
+    // and the limit tells `location = /a` from `location /a`.
     // SAFETY: caller guarantees `request` is valid.
     let r = unsafe { &*request };
     let server = NgxHttpCoreModule::server_conf(r).map(|s| s.server_name.to_string());
@@ -5918,7 +5919,8 @@ unsafe fn check_invoice_rate_limit(
         server.unwrap_or_default(),
         location.unwrap_or_default()
     );
-    let key = ngx_l402_core::invoice_rate_limit_key(ip, &route);
+    let counted = format!("{route} {max_requests}/{window_secs}");
+    let key = ngx_l402_core::invoice_rate_limit_key(ip, &counted);
 
     let count: u64 = match redis::Script::new(
         r#"

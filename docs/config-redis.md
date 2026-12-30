@@ -58,7 +58,7 @@ Environment=L402_PREIMAGE_TTL_SECONDS=86400      # Default: 24 hours
 Environment=L402_CASHU_TOKEN_TTL_SECONDS=86400   # Default: 24 hours
 ```
 
-**How it works**: After successful verification, a SHA-256 hash of the preimage or token is stored in Redis, and reusing the credential is rejected with `401`. Protection persists across Nginx restarts and works with multiple Nginx instances.
+**How it works**: After successful verification, a SHA-256 hash of the preimage or token is stored in Redis, and reusing the credential is rejected: an L402 token gets a new `402` challenge, a Cashu token `401`, or `400` in `X-Cashu`. Protection persists across Nginx restarts and works with multiple Nginx instances.
 
 A preimage's marker lives for `L402_PREIMAGE_TTL_SECONDS` or the macaroon's own timeout, whichever is longer. On routes with `l402_macaroon_timeout 0` it never expires, because neither does the macaroon. A Cashu token's marker lives for `L402_CASHU_TOKEN_TTL_SECONDS`.
 

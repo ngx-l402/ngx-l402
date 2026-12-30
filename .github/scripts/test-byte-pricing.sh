@@ -159,7 +159,7 @@ check "$(msat "$inv")" 30000 "which is priced by its size"
 read -r status _ _ < <(upload 1024 -H "Authorization: $small")
 check "$status" 201 "it still pays for the body it was bought for"
 read -r status _ _ < <(upload 1024 -H "Authorization: $small")
-check "$status" 401 "once"
+check "$status" 402 "once"
 status=$(head -c 1024 /dev/zero |
     docker run --rm -i --network "container:$container" curlimages/curl:8.11.1 \
         -s --max-time 30 -X PUT -H 'Expect:' -H 'Transfer-Encoding: chunked' \

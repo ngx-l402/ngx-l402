@@ -44,8 +44,10 @@ graph TD;
     NV -->|Invalid| Q[Return 401 Unauthorized]
     AD -->|No / preimage provided| N["Verify macaroon/preimage OR Cashu proofs (whitelist; P2PK lock if enabled; double-spend check; amount >= price)"]
     N --> O{Verification Success?}
-    O -->|No| Q
     O -->|Yes| P
+    O -->|No| S{"L402 token sold here, but used up, expired or for another request?"}
+    S -->|Yes| F
+    S -->|No| Q
 ```
 
 > **Auto-detect**: When `l402_auto_detect_payment on` is set and the client sends only `Authorization: L402 <macaroon>` (no preimage), the server queries the Lightning node directly. Supported on **LND**, **CLN**, **BOLT12**, **Eclair**, and **NWC** wallets that implement `lookup_invoice` — see [the support matrix](./lightning.md#backend-support-matrix).
@@ -55,17 +57,18 @@ graph TD;
 | Status | When |
 |---|---|
 | `200` | Payment verified — the upstream response is returned |
-| `402` | No credential presented, or auto-detect found the invoice unpaid. Carries the `WWW-Authenticate` L402 challenge, and `X-Cashu` when Cashu is enabled |
-| `401` | A credential was presented in `Authorization` and failed: malformed, tampered, replayed, or the preimage does not match. Carries `WWW-Authenticate: L402`; retry without a credential for a fresh challenge |
+| `402` | No credential presented, an L402 token sold here is used up, expired or for another request, or auto-detect found the invoice unpaid. Carries the `WWW-Authenticate` L402 challenge, and `X-Cashu` when Cashu is enabled |
+| `401` | A credential was presented in `Authorization` and failed: malformed, tampered, a Cashu token already spent, or the preimage does not match. With auto-detect and no preimage, also a used or expired token. Carries `WWW-Authenticate: L402`; retry without a credential for a fresh challenge |
 | `400` | A Cashu token from an unlisted mint, in the wrong unit, or below the price once the mint's input fee is taken out. Also any refused `X-Cashu` token or `X-Lightning` proof, with an `X-Reason` saying why |
 | `429` | Invoice rate limit hit (`l402_invoice_rate_limit`) |
 | `500` | The gateway failed — an unreachable mint, Lightning node or Redis, or a failed database write, not a problem with your payment |
 | `503` | A Lightning credential arrived while `REDIS_URL` is set but Redis is unreachable; retry once it is back |
 
-`402` only asks for payment: the initial challenge, or an auto-detect invoice
-not paid yet. A credential that fails is `401`, never `402` — [the L402
+`402` asks for a payment: the first one, or a new one because the token is no
+longer good for this request. A forged token, or one with a wrong preimage, is
+`401`. [The L402
 specification](https://github.com/lightninglabs/L402/blob/master/protocol-specification.md)
-requires this so clients can tell "you need to pay" from "your credential is
+asks for both, so clients can tell "you need to pay" from "your credential is
 broken". The `400` cases are the ones
 [NUT-24](https://github.com/cashubtc/nuts/blob/main/24.md) names, and a payment
 proof refused in a

@@ -802,6 +802,19 @@ pub fn cache_settled_preimage(payment_hash: &[u8], preimage: &[u8]) -> Result<()
     Ok(())
 }
 
+/// Notes for 2 seconds that the node called an invoice unpaid. A token is free
+/// until it is paid, and its holder can send it as often as they like. The
+/// payment page asks every 3 seconds.
+fn unpaid_key(payment_hash: &[u8]) -> String {
+    format!("l402:unpaid:{}", hex::encode(payment_hash))
+}
+
+fn is_known_unpaid(payment_hash: &[u8]) -> bool {
+    redis_pool()
+        .and_then(|pool| pool.get().ok())
+        .is_some_and(|mut conn| conn.exists(unpaid_key(payment_hash)).unwrap_or(false))
+}
+
 /// Parse the macaroon from an L402 authorization string and return
 /// the raw 32-byte payment hash embedded in its identifier.
 ///
@@ -1110,20 +1123,18 @@ impl L402Module {
         };
 
         let guard = ln_client.lock().await;
-        // A token is free until it is paid, and its holder can send it as often
-        // as they like, so the node is asked about an unpaid one only every 2
-        // seconds. The payment page asks every 3.
-        let unpaid_key = format!("l402:unpaid:{}", hex::encode(&payment_hash));
-        let redis = || redis_pool()?.get().ok();
-        if redis().is_some_and(|mut conn| conn.exists(&unpaid_key).unwrap_or(false)) {
+        // Another request may have asked while this one waited.
+        if is_known_unpaid(&payment_hash) {
             return Ok(None);
         }
+        let unpaid_key = unpaid_key(&payment_hash);
         let preimage = guard
             .lookup_invoice(payment_hash)
             .await
             .map_err(|e| e.to_string())?;
         if preimage.is_none() {
-            let _ = redis().map(|mut conn| conn.set_ex::<_, _, ()>(&unpaid_key, 1, 2));
+            let conn = redis_pool().and_then(|pool| pool.get().ok());
+            let _ = conn.map(|mut conn| conn.set_ex::<_, _, ()>(unpaid_key, 1, 2));
         }
         Ok(preimage)
     }
@@ -3773,6 +3784,9 @@ pub fn l402_access_handler(
                     if let Some(cached) = get_cached_settled_preimage(&payment_hash) {
                         debug!("💾 Using cached settled preimage");
                         cached
+                    } else if is_known_unpaid(&payment_hash) {
+                        info!("⏳ Invoice not yet settled — returning 402");
+                        return 402;
                     } else {
                         // Reuse the per-worker LN client + handler runtime (same as
                         // invoice generation) — no separate detector or runtime.

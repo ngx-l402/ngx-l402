@@ -622,6 +622,8 @@ async fn update_api(
             // Another server: it has to show the secret check too. If it
             // already has one, the endpoint stays live.
             new.verified = secret_check(&up, pinned, &old).await? == SecretCheck::Enforced;
+        } else {
+            check_move(&old, &up, pinned).await?;
         }
         new.upstream_url = up.url();
         new.pinned_ip = pinned.to_string();
@@ -645,9 +647,9 @@ async fn update_api(
     }
     if resumed && !checked {
         let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
-        new.pinned_ip = validate::resolve_public(&up.host, up.port, &st.cfg)
-            .await?
-            .to_string();
+        let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+        check_move(&old, &up, pinned).await?;
+        new.pinned_ip = pinned.to_string();
     }
 
     let api = commit(&st, &slug, move |st, api| {
@@ -659,6 +661,7 @@ async fn update_api(
                 a.lightning_address.clone(),
                 a.price_sats,
                 a.tools.clone(),
+                a.verified,
             )
         };
         // The checks above were for these settings together.
@@ -788,6 +791,23 @@ async fn secret_check(
     Ok(mcp::check_secret(up, ip, is_mcp, &api.origin_secret, &random_hex(24)).await?)
 }
 
+/// Whether an API may follow its domain to another address. Over https the
+/// certificate shows that the new server belongs to the domain. Over http it
+/// can be anybody's, so for an API that is live it has to pass the check too.
+async fn check_move(api: &ApiRecord, up: &validate::Upstream, to: IpAddr) -> ApiResult<()> {
+    if !api.verified
+        || up.scheme == "https"
+        || api.pinned_ip == to.to_string()
+        || secret_check(up, to, api).await? == SecretCheck::Enforced
+    {
+        return Ok(());
+    }
+    Err(ApiError::Bad(format!(
+        "{} points to another server now, which failed the check for your gateway secret. Set the secret up there, then try again.",
+        up.host
+    )))
+}
+
 #[derive(Serialize)]
 struct VerifyResp {
     result: SecretCheck,
@@ -813,7 +833,10 @@ async fn verify(
     let api = if result == SecretCheck::Enforced && !checked.verified {
         let api = commit(&st, &slug, move |st, api| {
             // Only if it still points at the server we checked.
-            if !api.verified && api.upstream_url == checked.upstream_url {
+            if !api.verified
+                && api.upstream_url == checked.upstream_url
+                && api.pinned_ip == checked.pinned_ip
+            {
                 room_for(st, true)?;
                 api.verified = true;
             }
@@ -918,10 +941,14 @@ async fn admin_enable(
     let old = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
     let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+    check_move(&old, &up, pinned).await?;
     let prices = all_prices(old.price_sats, &old.tools);
     check_ln_all(&st, &old.lightning_address, &prices).await?;
     let api = commit(&st, &slug, move |st, api| {
-        if api.upstream_url != old.upstream_url || api.lightning_address != old.lightning_address {
+        if api.upstream_url != old.upstream_url
+            || api.lightning_address != old.lightning_address
+            || api.verified != old.verified
+        {
             return Err(ApiError::Conflict);
         }
         // Disabled APIs don't count toward the beta cap.
@@ -975,6 +1002,8 @@ async fn sync_all(st: &AppState) -> anyhow::Result<()> {
 async fn recheck_upstreams(st: &AppState) {
     let Ok(apis) = st.db.all() else { return };
     let mut found = Vec::new();
+    // Side by side: a server can take minutes to fail its check.
+    let mut moves = tokio::task::JoinSet::new();
     for api in apis.into_iter().filter(|a| a.status == Status::Active) {
         let Some(up) = nginx::upstream_of(&api, &st.cfg) else {
             continue;
@@ -991,7 +1020,10 @@ async fn recheck_upstreams(st: &AppState) {
             Ok(addrs) => {
                 let pinned: Option<IpAddr> = api.pinned_ip.parse().ok();
                 if !pinned.is_some_and(|p| addrs.contains(&p)) {
-                    found.push((api, Ok(addrs[0])));
+                    moves.spawn(async move {
+                        let ok = check_move(&api, &up, addrs[0]).await.is_ok();
+                        (api, addrs[0], ok)
+                    });
                 }
             }
             Err(validate::ResolveError::NotPublic) => found.push((api, Err("API"))),
@@ -999,11 +1031,20 @@ async fn recheck_upstreams(st: &AppState) {
             Err(validate::ResolveError::Failed(_)) => {}
         }
     }
+    while let Some(checked) = moves.join_next().await {
+        match checked {
+            Ok((api, ip, true)) => found.push((api, Ok(ip))),
+            Ok((api, ip, false)) => {
+                tracing::warn!(slug = %api.slug, new = %ip, "upstream IP changed, but the server there fails the secret check; keeping the old one");
+            }
+            Err(e) => tracing::error!("checking a moved upstream failed: {e}"),
+        }
+    }
     if found.is_empty() {
         return;
     }
 
-    // The lookups took a while: leave alone any API that changed meanwhile.
+    // The checks took a while: leave alone any API that changed meanwhile.
     let _guard = st.writes.lock().await;
     let mut changes = Vec::new();
     let mut updated = Vec::new();
@@ -1015,6 +1056,7 @@ async fn recheck_upstreams(st: &AppState) {
             || api.upstream_url != seen.upstream_url
             || api.pinned_ip != seen.pinned_ip
             || api.lightning_address != seen.lightning_address
+            || api.verified != seen.verified
         {
             continue;
         }
@@ -1221,6 +1263,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
         assert_eq!(status(&st, "moved234"), Status::Disabled);
         assert_eq!(status(&st, "stayed23"), Status::Active);
+    }
+
+    /// Its owner can point a domain at a server they don't run.
+    #[tokio::test]
+    async fn a_live_api_only_moves_to_a_server_that_checks_the_secret() {
+        let app = Router::new().fallback(|uri: axum::http::Uri, h: HeaderMap| async move {
+            let secret = h.get("x-l402-gateway-secret").is_some_and(|v| v == "f00d");
+            match uri.path() == "/open" || secret {
+                true => StatusCode::OK,
+                false => StatusCode::UNAUTHORIZED,
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let st = service("moves", &[("moved234", "alice@8.8.8.8", Status::Active)]);
+        let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
+        let mut api = st.db.get("moved234").unwrap().unwrap();
+        let mut up = validate::Upstream {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: "/closed".into(),
+        };
+        assert!(check_move(&api, &up, addr.ip()).await.is_ok());
+        up.path = "/open".into();
+        assert!(check_move(&api, &up, addr.ip()).await.is_err());
+        api.verified = false;
+        assert!(check_move(&api, &up, addr.ip()).await.is_ok());
     }
 
     /// The recheck skips an API that isn't live, so its wallet can have moved.

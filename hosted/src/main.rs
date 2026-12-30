@@ -637,6 +637,8 @@ async fn update_api(
             // Another server: it has to show the secret check too. If it
             // already has one, the endpoint stays live.
             new.verified = secret_check(&up, pinned, &old).await? == SecretCheck::Enforced;
+        } else {
+            check_move(&old, &up, pinned).await?;
         }
         new.upstream_url = up.url();
         new.pinned_ip = pinned.to_string();
@@ -648,19 +650,21 @@ async fn update_api(
         .lightning_address
         .as_deref()
         .unwrap_or(&old.lightning_address);
+    // Paused APIs aren't re-checked, so the wallet and the server may have moved.
+    let resumed = req.paused == Some(false) && old.status == Status::Paused;
     if req.lightning_address.is_some()
+        || resumed
         || all_prices(new.price_sats, &new.tools) != all_prices(old.price_sats, &old.tools)
     {
         // A new price can fall outside the wallet's min/max, so re-check either way.
         new.lightning_address =
             check_ln_all(&st, ln_input, &all_prices(new.price_sats, &new.tools)).await?;
     }
-    if req.paused == Some(false) && old.status == Status::Paused && !checked {
-        // Paused APIs aren't re-checked, so the server may have moved meanwhile.
+    if resumed && !checked {
         let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
-        new.pinned_ip = validate::resolve_public(&up.host, up.port, &st.cfg)
-            .await?
-            .to_string();
+        let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+        check_move(&old, &up, pinned).await?;
+        new.pinned_ip = pinned.to_string();
     }
 
     let api = commit(&st, &slug, move |st, api| {
@@ -672,6 +676,7 @@ async fn update_api(
                 a.lightning_address.clone(),
                 a.price_sats,
                 a.tools.clone(),
+                a.verified,
             )
         };
         // The checks above were for these settings together.
@@ -801,6 +806,23 @@ async fn secret_check(
     Ok(mcp::check_secret(up, ip, is_mcp, &api.origin_secret, &random_hex(24)).await?)
 }
 
+/// Whether an API may follow its domain to another address. Over https the
+/// certificate shows that the new server belongs to the domain. Over http it
+/// can be anybody's, so for an API that is live it has to pass the check too.
+async fn check_move(api: &ApiRecord, up: &validate::Upstream, to: IpAddr) -> ApiResult<()> {
+    if !api.verified
+        || up.scheme == "https"
+        || api.pinned_ip == to.to_string()
+        || secret_check(up, to, api).await? == SecretCheck::Enforced
+    {
+        return Ok(());
+    }
+    Err(ApiError::Bad(format!(
+        "{} points to another server now, which failed the check for your gateway secret. Set the secret up there, then try again.",
+        up.host
+    )))
+}
+
 #[derive(Serialize)]
 struct VerifyResp {
     result: SecretCheck,
@@ -827,7 +849,10 @@ async fn verify(
     let api = if result == SecretCheck::Enforced && !checked.verified {
         let api = commit(&st, &slug, move |st, api| {
             // Only if it still points at the server we checked.
-            if !api.verified && api.upstream_url == checked.upstream_url {
+            if !api.verified
+                && api.upstream_url == checked.upstream_url
+                && api.pinned_ip == checked.pinned_ip
+            {
                 room_for(st, true)?;
                 api.verified = true;
             }
@@ -933,8 +958,14 @@ async fn admin_enable(
     let old = st.db.get(&slug)?.ok_or(ApiError::NotFound)?;
     let up = nginx::upstream_of(&old, &st.cfg).ok_or(ApiError::Internal)?;
     let pinned = validate::resolve_public(&up.host, up.port, &st.cfg).await?;
+    check_move(&old, &up, pinned).await?;
+    let prices = all_prices(old.price_sats, &old.tools);
+    check_ln_all(&st, &old.lightning_address, &prices).await?;
     let api = commit(&st, &slug, move |st, api| {
-        if api.upstream_url != old.upstream_url {
+        if api.upstream_url != old.upstream_url
+            || api.lightning_address != old.lightning_address
+            || api.verified != old.verified
+        {
             return Err(ApiError::Conflict);
         }
         // Disabled APIs don't count toward the beta cap.
@@ -982,52 +1013,81 @@ async fn sync_all(st: &AppState) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!(e.0))
 }
 
-/// Periodically re-resolve every active upstream. If a name now points at a
-/// private address, take that API offline; if its IPs moved, re-pin.
+/// Periodically re-resolve every active upstream, and its Lightning address. If
+/// a name now points at a private address, take that API offline; if the
+/// upstream's IPs moved, re-pin.
 async fn recheck_upstreams(st: &AppState) {
     let Ok(apis) = st.db.all() else { return };
     let mut found = Vec::new();
+    // Side by side: a server can take minutes to fail its check.
+    let mut moves = tokio::task::JoinSet::new();
     for api in apis.into_iter().filter(|a| a.status == Status::Active) {
         let Some(up) = nginx::upstream_of(&api, &st.cfg) else {
             continue;
         };
+        // Not pinned: the module looks the wallet up again for each invoice.
+        if let Ok((_, wallet)) = validate::parse_lightning_address(&api.lightning_address) {
+            let lookup = validate::resolve_all_public(&wallet, 443, &st.cfg).await;
+            if matches!(lookup, Err(validate::ResolveError::NotPublic)) {
+                found.push((api, Err("Lightning address")));
+                continue;
+            }
+        }
         match validate::resolve_all_public(&up.host, up.port, &st.cfg).await {
             Ok(addrs) => {
                 let pinned: Option<IpAddr> = api.pinned_ip.parse().ok();
                 if !pinned.is_some_and(|p| addrs.contains(&p)) {
-                    found.push((api, Some(addrs[0])));
+                    moves.spawn(async move {
+                        let ok = check_move(&api, &up, addrs[0]).await.is_ok();
+                        (api, addrs[0], ok)
+                    });
                 }
             }
-            Err(validate::ResolveError::NotPublic) => found.push((api, None)),
+            Err(validate::ResolveError::NotPublic) => found.push((api, Err("API"))),
             // Transient DNS trouble: keep serving the IP we already validated.
             Err(validate::ResolveError::Failed(_)) => {}
+        }
+    }
+    while let Some(checked) = moves.join_next().await {
+        match checked {
+            Ok((api, ip, true)) => found.push((api, Ok(ip))),
+            Ok((api, ip, false)) => {
+                tracing::warn!(slug = %api.slug, new = %ip, "upstream IP changed, but the server there fails the secret check; keeping the old one");
+            }
+            Err(e) => tracing::error!("checking a moved upstream failed: {e}"),
         }
     }
     if found.is_empty() {
         return;
     }
 
-    // The lookups took a while: leave alone any API that changed meanwhile.
+    // The checks took a while: leave alone any API that changed meanwhile.
     let _guard = st.writes.lock().await;
     let mut changes = Vec::new();
     let mut updated = Vec::new();
-    for (seen, new_ip) in found {
+    for (seen, result) in found {
         let Ok(Some(mut api)) = st.db.get(&seen.slug) else {
             continue;
         };
         if api.status != Status::Active
             || api.upstream_url != seen.upstream_url
             || api.pinned_ip != seen.pinned_ip
+            || api.lightning_address != seen.lightning_address
+            || api.verified != seen.verified
         {
             continue;
         }
-        if let Some(ip) = new_ip {
-            tracing::info!(slug = %api.slug, new = %ip, "upstream IP changed, re-pinning");
-            api.pinned_ip = ip.to_string();
-        } else {
-            tracing::warn!(slug = %api.slug, "upstream now resolves to a non-public address, disabling");
-            api.status = Status::Disabled;
-            api.status_reason = Some("The API's domain now points to a private address.".into());
+        match result {
+            Ok(ip) => {
+                tracing::info!(slug = %api.slug, new = %ip, "upstream IP changed, re-pinning");
+                api.pinned_ip = ip.to_string();
+            }
+            Err(whose) => {
+                let reason = format!("The {whose}'s domain now points to a private address.");
+                tracing::warn!(slug = %api.slug, "disabling: {reason}");
+                api.status = Status::Disabled;
+                api.status_reason = Some(reason);
+            }
         }
         changes.push((api.slug.clone(), nginx::render(&api, &st.cfg)));
         updated.push(api);
@@ -1156,4 +1216,135 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service with these APIs. Their hosts are addresses, so the tests need
+    /// no DNS.
+    fn service(name: &str, apis: &[(&str, &str, Status)]) -> Shared {
+        std::env::set_var("GATEWAY_BASE_URL", "https://gw.example.org");
+        let mut cfg = Config::from_env().unwrap();
+        cfg.nginx_include_dir =
+            std::env::temp_dir().join(format!("l402-{name}-{}", std::process::id()));
+        cfg.nginx_dry_run = true;
+        cfg.admin_token = Some("token".into());
+        let st = AppState {
+            db: Db::open(std::path::Path::new(":memory:")).unwrap(),
+            nginx: Applier::new(&cfg).unwrap(),
+            limiter: Limiter::new(),
+            writes: tokio::sync::Mutex::new(()),
+            cfg,
+        };
+        for (slug, lightning_address, status) in apis {
+            let api = ApiRecord {
+                slug: slug.to_string(),
+                name: "Weather".into(),
+                upstream_url: "http://1.1.1.1/".into(),
+                pinned_ip: "1.1.1.1".into(),
+                price_sats: 10,
+                lightning_address: lightning_address.to_string(),
+                origin_secret: "f00d".into(),
+                manage_token_hash: hash_token("token"),
+                status: status.clone(),
+                status_reason: None,
+                created_ip: "1.2.3.4".into(),
+                created_at: 0,
+                updated_at: 0,
+                kind: Kind::Http,
+                tools: vec![],
+                headers_enforced: false,
+                verified: true,
+            };
+            st.db.insert(&api).unwrap();
+        }
+        Arc::new(st)
+    }
+
+    fn status(st: &AppState, slug: &str) -> Status {
+        st.db.get(slug).unwrap().unwrap().status
+    }
+
+    #[tokio::test]
+    async fn recheck_covers_the_lightning_address() {
+        let st = service(
+            "recheck",
+            &[
+                ("moved234", "alice@127.0.0.1", Status::Active),
+                ("stayed23", "alice@8.8.8.8", Status::Active),
+            ],
+        );
+        recheck_upstreams(&st).await;
+        let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
+        assert_eq!(status(&st, "moved234"), Status::Disabled);
+        assert_eq!(status(&st, "stayed23"), Status::Active);
+    }
+
+    /// Its owner can point a domain at a server they don't run.
+    #[tokio::test]
+    async fn a_live_api_only_moves_to_a_server_that_checks_the_secret() {
+        let app = Router::new().fallback(|uri: axum::http::Uri, h: HeaderMap| async move {
+            let secret = h.get("x-l402-gateway-secret").is_some_and(|v| v == "f00d");
+            match uri.path() == "/open" || secret {
+                true => StatusCode::OK,
+                false => StatusCode::UNAUTHORIZED,
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let st = service("moves", &[("moved234", "alice@8.8.8.8", Status::Active)]);
+        let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
+        let mut api = st.db.get("moved234").unwrap().unwrap();
+        let mut up = validate::Upstream {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: "/closed".into(),
+        };
+        assert!(check_move(&api, &up, addr.ip()).await.is_ok());
+        up.path = "/open".into();
+        assert!(check_move(&api, &up, addr.ip()).await.is_err());
+        api.verified = false;
+        assert!(check_move(&api, &up, addr.ip()).await.is_ok());
+    }
+
+    /// The recheck skips an API that isn't live, so its wallet can have moved.
+    #[tokio::test]
+    async fn going_live_again_covers_the_lightning_address() {
+        let st = service(
+            "resume",
+            &[
+                ("paused23", "alice@127.0.0.1", Status::Paused),
+                ("disabled", "alice@127.0.0.1", Status::Disabled),
+            ],
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer token"));
+        let resume = UpdateReq {
+            name: None,
+            upstream_url: None,
+            price_sats: None,
+            lightning_address: None,
+            paused: Some(false),
+            tools: None,
+            rediscover: false,
+        };
+        let resumed = update_api(
+            State(st.clone()),
+            ConnectInfo(SocketAddr::from(([1, 2, 3, 4], 5))),
+            Path("paused23".into()),
+            headers.clone(),
+            Json(resume),
+        );
+        assert!(resumed.await.is_err());
+        let enabled = admin_enable(State(st.clone()), Path("disabled".into()), headers);
+        assert!(enabled.await.is_err());
+        let _ = std::fs::remove_dir_all(&st.cfg.nginx_include_dir);
+        assert_eq!(status(&st, "paused23"), Status::Paused);
+        assert_eq!(status(&st, "disabled"), Status::Disabled);
+    }
 }

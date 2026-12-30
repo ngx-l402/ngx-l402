@@ -138,7 +138,7 @@ fn parse(input: &str, cfg: &Config, base_url: bool) -> Result<Upstream, Invalid>
         return invalid("That host can't be used as an upstream.");
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if !is_public_ip(&ip) || cfg.blocked_ips.contains(&ip) {
+        if !may_connect(&ip, cfg) {
             return invalid("The API must be reachable on a public IP address.");
         }
         // nginx can't check a certificate against an IP address.
@@ -161,6 +161,11 @@ fn parse(input: &str, cfg: &Config, base_url: bool) -> Result<Upstream, Invalid>
         port,
         path,
     })
+}
+
+/// True for a public address that isn't blocked, `::ffff:1.2.3.4` being 1.2.3.4.
+fn may_connect(ip: &IpAddr, cfg: &Config) -> bool {
+    is_public_ip(ip) && !cfg.blocked_ips.contains(&ip.to_canonical())
 }
 
 /// True only for globally routable unicast addresses.
@@ -189,7 +194,8 @@ fn is_public_v4(ip: &Ipv4Addr) -> bool {
         || (o[0] == 100 && (o[1] & 0xc0) == 64)        // 100.64.0.0/10 carrier-grade NAT
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 protocol assignments
         || (o[0] == 198 && (o[1] & 0xfe) == 18)        // 198.18.0.0/15 benchmarking
-        || o[0] >= 240) // 240.0.0.0/4 reserved
+        || o[0] >= 240                                 // 240.0.0.0/4 reserved
+        || o == [168, 63, 129, 16]) // the host of an Azure VM
 }
 
 fn is_public_v6(ip: &Ipv6Addr) -> bool {
@@ -218,9 +224,7 @@ pub async fn resolve_all_public(
     port: u16,
     cfg: &Config,
 ) -> Result<Vec<IpAddr>, ResolveError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![ip]);
-    }
+    // An IP address "resolves" to itself, and is checked like the others.
     let lookup = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host.to_string(), port)),
@@ -238,10 +242,7 @@ pub async fn resolve_all_public(
     if addrs.is_empty() {
         return Err(ResolveError::Failed(format!("{host} has no DNS records.")));
     }
-    if addrs
-        .iter()
-        .any(|ip| !is_public_ip(ip) || cfg.blocked_ips.contains(ip))
-    {
+    if addrs.iter().any(|ip| !may_connect(ip, cfg)) {
         return Err(ResolveError::NotPublic);
     }
     // IPv4 first: not every VPS has working IPv6 egress.
@@ -302,6 +303,7 @@ pub fn parse_lightning_address(addr: &str) -> Result<(String, String), Invalid> 
 #[derive(serde::Deserialize)]
 struct PayRequest {
     tag: Option<String>,
+    callback: Option<String>,
     #[serde(rename = "minSendable")]
     min_sendable: Option<i64>,
     #[serde(rename = "maxSendable")]
@@ -372,11 +374,24 @@ pub async fn lookup_lightning_address(addr: &str, cfg: &Config) -> Result<LnInfo
     if pr.tag.as_deref() != Some("payRequest") {
         return invalid("That address doesn't accept Lightning payments (no payRequest).");
     }
+    check_callback(pr.callback.as_deref().unwrap_or_default(), cfg).await?;
     Ok(LnInfo {
         address: format!("{user}@{domain}"),
         min_sats: pr.min_sendable.map(|m| (m + 999) / 1000),
         max_sats: pr.max_sendable.map(|m| m / 1000),
     })
+}
+
+/// The gateway asks this URL for every invoice, so it must be as public as the
+/// address itself. A wallet can still tell the gateway another one later.
+async fn check_callback(callback: &str, cfg: &Config) -> Result<(), Invalid> {
+    let Some(url) = Url::parse(callback).ok().filter(|u| u.scheme() == "https") else {
+        return invalid("The wallet's reply has no https:// address to get invoices from.");
+    };
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or(443);
+    resolve_public(host.trim_matches(['[', ']']), port, cfg).await?;
+    Ok(())
 }
 
 /// Fail if `price_sats` is outside what the wallet accepts.
@@ -448,6 +463,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn blocked_and_private_addresses_are_refused_in_every_form() {
+        let mut c = cfg();
+        c.blocked_ips = vec!["8.8.8.8".parse().unwrap()];
+        assert!(resolve_public("1.1.1.1", 443, &c).await.is_ok());
+        for ip in ["8.8.8.8", "::ffff:8.8.8.8", "127.0.0.1", "169.254.169.254"] {
+            assert!(resolve_public(ip, 443, &c).await.is_err(), "{ip}");
+        }
+        assert!(parse_upstream("http://[::ffff:8.8.8.8]:8080/", &c).is_err());
+        // A Lightning address can name an IP address too.
+        assert!(lookup_lightning_address("alice@127.0.0.1", &c)
+            .await
+            .is_err_and(|e| e.0.contains("private or blocked")));
+    }
+
+    #[tokio::test]
+    async fn wallets_must_give_out_invoices_on_a_public_https_address() {
+        let mut c = cfg();
+        c.blocked_ips = vec!["8.8.8.8".parse().unwrap()];
+        // Addresses instead of names, so the test needs no DNS.
+        for (callback, allowed) in [
+            ("https://1.1.1.1/lnurlp/alice", true),
+            ("https://1.1.1.1:8443/lnurlp/alice?id=1", true),
+            ("https://[2606:4700:4700::1111]/lnurlp/alice", true),
+            ("http://1.1.1.1/lnurlp/alice", false),
+            ("https://10.0.0.5/lnurlp/alice", false),
+            ("https://[::1]/lnurlp/alice", false),
+            ("https://8.8.8.8/lnurlp/alice", false),
+            ("https://169.254.169.254/latest/meta-data/", false),
+            ("", false),
+        ] {
+            let got = check_callback(callback, &c).await;
+            assert_eq!(got.is_ok(), allowed, "{callback}");
+        }
+    }
+
     #[test]
     fn public_ip_rules() {
         for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
@@ -460,6 +511,7 @@ mod tests {
             "172.16.0.1",
             "192.168.1.1",
             "169.254.169.254",
+            "168.63.129.16",
             "100.64.0.1",
             "198.18.0.1",
             "224.0.0.1",

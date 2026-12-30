@@ -122,6 +122,7 @@ We prefer coordinated disclosure:
   operator migration.
 - Reporters who follow this policy will typically be credited in the
   advisory and release notes (let us know if you'd rather remain anonymous).
+- There is currently no bug bounty, so we can't pay for reports.
 
 ## Thanks
 

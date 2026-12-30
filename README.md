@@ -95,7 +95,7 @@ curl -i http://localhost:8000/protected  # 402 Payment Required
   </tr>
 </table>
 
-Running ngx_l402 in production? Open a PR to add your site.
+**Are you using ngx_l402?** Please let us know on [Discord](https://discord.gg/nYN6WBXJwd) or in [GitHub Discussions](https://github.com/ngx-l402/ngx-l402/discussions). To list your site here, open a PR.
 
 ## 💬 Community
 
@@ -113,6 +113,10 @@ Building something paid with Lightning, or thinking about it? Come hang out with
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+## Security
+
+Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md). There is currently no bug bounty, so we can't pay for reports, but we're glad to credit you.
 
 ## License
 

@@ -149,7 +149,9 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
              proxy_ssl_name {};\n    \
              proxy_ssl_verify on;\n    \
              proxy_ssl_verify_depth 4;\n    \
-             proxy_ssl_trusted_certificate {};\n",
+             proxy_ssl_trusted_certificate {};\n    \
+             # APIs at one address would share a session, and with it the name it is for.\n    \
+             proxy_ssl_session_reuse off;\n",
             up.host, cfg.upstream_ca_file
         )
     } else {
@@ -217,6 +219,8 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
 {kind_block}
     proxy_http_version         1.1;
     proxy_connect_timeout      5s;
+    # Slow readers would fill the disk.
+    proxy_max_temp_file_size   0;
     proxy_set_header Host                  "{authority}";
     # The payment proof is for the gateway, not for the upstream.
     proxy_set_header Authorization         "";
@@ -224,6 +228,14 @@ fn render_active(api: &ApiRecord, up: &Upstream, ip: IpAddr, cfg: &Config) -> St
     # Every API shares the gateway's domain, so one's cookies would reach them all.
     proxy_set_header Cookie                "";
     proxy_hide_header Set-Cookie;
+    # With these an upstream could undo that, and buffer what should be streamed.
+    proxy_ignore_headers X-Accel-Redirect X-Accel-Buffering;
+    # Pages share the domain too. Sandboxed, each is a site of its own, without
+    # storage or service workers. The rest would count for the whole domain.
+    add_header Content-Security-Policy "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads" always;
+    proxy_hide_header Service-Worker-Allowed;
+    proxy_hide_header Clear-Site-Data;
+    proxy_hide_header NEL;
     # Lets the upstream reject requests that didn't come through the paywall.
     proxy_set_header X-L402-Gateway-Secret "{secret}";
     proxy_set_header X-Forwarded-For       $proxy_add_x_forwarded_for;
@@ -595,6 +607,21 @@ mod tests {
         assert!(out.contains("proxy_ssl_verify on;"));
         assert!(out.contains("proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;"));
         assert!(out.contains("X-L402-Gateway-Secret \"f00d\""));
+    }
+
+    #[test]
+    fn apis_do_not_disturb_each_other() {
+        for api in [api(Status::Active), mcp_api(true)] {
+            let out = render(&api, &cfg()).unwrap();
+            for line in [
+                "proxy_max_temp_file_size   0;",
+                "proxy_ignore_headers X-Accel-Redirect X-Accel-Buffering;",
+                "add_header Content-Security-Policy \"sandbox allow-scripts ",
+                "proxy_ssl_session_reuse off;",
+            ] {
+                assert!(out.contains(line), "{line}");
+            }
+        }
     }
 
     #[test]

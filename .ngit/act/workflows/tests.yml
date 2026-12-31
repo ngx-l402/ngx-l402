@@ -2035,6 +2035,7 @@ jobs:
             sh -c 'apk add -q sqlite && sqlite3 /data/cashu_tokens.db "SELECT count(*) FROM proof"'
           if ! docker exec nginx-lnd test -e /app/data/cashu_tokens.db-wal; then
             echo "❌ Opening the wallet with another program deleted nginx's -wal file"
+            docker logs nginx-lnd
             exit 1
           fi
           echo "✅ Another program can open the wallet while nginx uses it"

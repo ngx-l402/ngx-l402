@@ -2386,6 +2386,11 @@ jobs:
           docker exec nginx-lnd chmod 755 /root
           bash .github/scripts/test-x-lightning.sh nginx-lnd lndnode
 
+      - name: Run Integration Tests - L402 clients and attack tests
+        run: |
+          docker exec nginx-lnd chmod 755 /root
+          bash .github/scripts/test-clients.sh nginx-lnd lndnode
+
       - name: Run Integration test - Redis configured but down fails closed
         run: |
           source .github/scripts/ci-wait.sh

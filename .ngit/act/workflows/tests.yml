@@ -2029,6 +2029,16 @@ jobs:
 
           echo "✅ Database regeneration and wallet state restoration test passed!"
 
+          # SQLite deletes the -wal file when the last program using a database
+          # closes it. A backup tool must not count as the last one.
+          docker run --rm -v ngx-l402_cashu-data:/data alpine \
+            sh -c 'apk add -q sqlite && sqlite3 /data/cashu_tokens.db "SELECT count(*) FROM proof"'
+          if ! docker exec nginx-lnd test -e /app/data/cashu_tokens.db-wal; then
+            echo "❌ Opening the wallet with another program deleted nginx's -wal file"
+            exit 1
+          fi
+          echo "✅ Another program can open the wallet while nginx uses it"
+
           # --- Auto-generated mnemonic persists across restarts ---
           echo "Testing auto-generated mnemonic persists across restarts..."
           # Delete both wallet files from inside the running container (same UID)

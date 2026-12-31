@@ -29,11 +29,9 @@ use ngx_l402_core::{
     MSAT_PER_SAT,
 };
 
-// Database singleton using cdk-sqlite. Opened in the master; `CASHU_DB_PID`
-// records who opened it so a forked worker knows to open its own instead of
-// reusing a connection that belongs to another process.
-static CASHU_DB: OnceLock<Arc<cdk_sqlite::WalletSqliteDatabase>> = OnceLock::new();
-static CASHU_DB_PID: OnceLock<u32> = OnceLock::new();
+// This process's handle on the wallet database, opened on first use.
+static CASHU_DB: tokio::sync::Mutex<Option<Arc<cdk_sqlite::WalletSqliteDatabase>>> =
+    tokio::sync::Mutex::const_new(None);
 static CASHU_DB_URL: OnceLock<String> = OnceLock::new();
 
 // nginx strips the environment in workers, so `std::env::var` after the fork
@@ -103,34 +101,33 @@ fn melt_config() -> MeltConfig {
         max_proofs_per_melt: 0,
     })
 }
-// This worker's own handle, opened lazily on first use after fork.
-static WORKER_DB: tokio::sync::OnceCell<Arc<cdk_sqlite::WalletSqliteDatabase>> =
-    tokio::sync::OnceCell::const_new();
 
 /// The database handle for the current process.
-///
-/// A SQLite connection belongs to the process that opened it, so a worker never
-/// reuses the master's — it opens its own on first use.
 async fn get_db() -> Result<Arc<cdk_sqlite::WalletSqliteDatabase>, String> {
-    if CASHU_DB_PID.get().copied() == Some(std::process::id()) {
-        return CASHU_DB
-            .get()
-            .cloned()
-            .ok_or_else(|| "Cashu database not initialized".to_string());
+    let mut open = CASHU_DB.lock().await;
+    if let Some(db) = open.as_ref() {
+        return Ok(db.clone());
     }
-
-    WORKER_DB
-        .get_or_try_init(|| async {
-            let url = CASHU_DB_URL
-                .get()
-                .ok_or_else(|| "Cashu database not configured".to_string())?;
-            cdk_sqlite::WalletSqliteDatabase::new(url.as_str())
-                .await
-                .map(Arc::new)
-                .map_err(|e| format!("Failed to open Cashu database: {}", e))
-        })
+    let url = CASHU_DB_URL
+        .get()
+        .ok_or_else(|| "Cashu database not configured".to_string())?;
+    let db = cdk_sqlite::WalletSqliteDatabase::new(url.as_str())
         .await
-        .cloned()
+        .map_err(|e| format!("Failed to open Cashu database: {}", e))?;
+    Ok(open.insert(Arc::new(db)).clone())
+}
+
+/// Close the wallet database before nginx forks, and leave its files to the workers.
+///
+/// SQLite remembers in memory which locks its process holds. A worker forked
+/// with the database open would rely on that and never take the lock that marks
+/// the wallet as in use. Any other program that opens the wallet, even to read
+/// it, would then delete the `-wal` file, and the coins stored after that.
+pub fn close_db() {
+    CASHU_DB.blocking_lock().take();
+    if let Some(url) = CASHU_DB_URL.get() {
+        set_db_ownership(url);
+    }
 }
 
 // Lives in ngx_l402_core so the status mapping has runnable tests: this crate
@@ -315,6 +312,9 @@ fn resolve_wallet_mnemonic(db_url: &str) -> Result<(), String> {
 /// The data directory already names that user: as its owner, or, when root owns
 /// it (the Docker image), as its group, which 0660 lets write.
 ///
+/// Only for a closed database: closing a descriptor here drops every lock this
+/// process holds on the file.
+///
 /// Ownership and mode are applied to an `O_NOFOLLOW` descriptor, never to the
 /// path. This runs as root, so a path-based chown here is a privilege-
 /// escalation primitive: a symlink planted at `<db>-wal` would hand the link's
@@ -344,8 +344,7 @@ fn set_db_ownership(db_url: &str) {
                 continue;
             }
 
-            // Read-only is enough: fchown/fchmod act on the descriptor, and
-            // opening the SQLite files this way does not disturb them.
+            // Read-only is enough: fchown/fchmod act on the descriptor.
             let opened = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
@@ -380,17 +379,6 @@ fn set_db_ownership(db_url: &str) {
     }
     #[cfg(not(unix))]
     let _ = db_url;
-}
-
-/// Re-apply ownership once the master has finished its start-up writes.
-///
-/// Wallet restore and proof reconciliation run as root after the database is
-/// created, and SQLite writes -wal/-shm on the first write rather than at open,
-/// so they can appear after `initialize_cashu` has already set ownership.
-pub fn reapply_db_ownership() {
-    if let Some(url) = CASHU_DB_URL.get() {
-        set_db_ownership(url);
-    }
 }
 
 /// Decide where to persist a generated mnemonic. Prefers
@@ -759,13 +747,9 @@ pub fn initialize_cashu(db_url: &str) -> Result<(), String> {
 
     // Initialize SQLite database with WAL mode
     rt.block_on(async {
-        match cdk_sqlite::WalletSqliteDatabase::new(db_url).await {
-            Ok(db) => {
+        match get_db().await {
+            Ok(_) => {
                 info!("✅ Cashu SQLite database initialized successfully with WAL mode");
-                let _ = CASHU_DB.set(Arc::new(db));
-                let _ = CASHU_DB_PID.set(std::process::id());
-                set_db_ownership(db_url);
-
                 Ok(())
             }
             Err(e) => {
